@@ -362,6 +362,11 @@ export default function DraftPage() {
 
   const DRAFT_YEAR = 2026;
   const DRAFT_START_ISO = '2026-08-15T09:30:00-07:00';
+  const [leagueConfig, setLeagueConfig] = useState(null);
+  useEffect(() => {
+    fetch('/.netlify/functions/league-config').then((res) => res.ok ? res.json() : Promise.reject())
+      .then((data) => setLeagueConfig(data.config)).catch(() => {});
+  }, []);
   const [previewMode, setPreviewMode] = useState(false);
   const [timeLeft, setTimeLeft] = useState({
         total: 0,
@@ -854,9 +859,8 @@ function computeActiveDuration(startDate, endDate, tz = ACTIVE_TZ) {
     //     if (row?.startTime) setStartTime(row.startTime);
     //   })
     //   .catch(() => {});
-    // Keep static fallback for now.
-    setStartTime(DRAFT_START_ISO);
-  }, [DRAFT_START_ISO]);
+    setStartTime(leagueConfig?.draftStart || DRAFT_START_ISO);
+  }, [leagueConfig?.draftStart]);
    const draftStart = React.useMemo(() => new Date(startTime), [startTime]);
   // DraftLog tab readiness
   const [logsReady, setLogsReady] = useState(true);
@@ -920,8 +924,9 @@ function computeActiveDuration(startDate, endDate, tz = ACTIVE_TZ) {
     // Map normalized name -> actual sheet name
     const byNorm = new Map(playersPicks.map(p => [normalize(p.name), p.name]));
     // Return the provided order, translated to the exact sheet names if present
-    return RAW_DRAFT_ORDER.map((n) => byNorm.get(normalize(n)) || n);
-  }, [playersPicks]);
+    const configuredOrder = leagueConfig?.members?.length ? leagueConfig.members : RAW_DRAFT_ORDER;
+    return configuredOrder.map((n) => byNorm.get(normalize(n)) || n);
+  }, [playersPicks, leagueConfig?.members]);
   const totalTeams = teamOrder.length;
   const rounds = 3;
   const orderedPlayersPicks = React.useMemo(() => teamOrder.map((name) => (

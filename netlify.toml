@@ -5,3 +5,18 @@
 
 [build.environment]
   SECRETS_SCAN_OMIT_KEYS = "SHEETOPS_DRAFT_API_KEY,SHEETOPS_VOTES_API_KEY"
+
+[[redirects]]
+  from = "/api/commissionerAdmin"
+  to = "/.netlify/functions/commissioner-admin"
+  status = 200
+
+[[redirects]]
+  from = "/api/leagueConfig"
+  to = "/.netlify/functions/league-config"
+  status = 200
+
+[dev]
+  command = "npm run dev"
+  targetPort = 5173
+  port = 8888

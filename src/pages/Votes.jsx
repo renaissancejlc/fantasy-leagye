@@ -9,7 +9,7 @@ import Footer from '../components/Footer';
 // ---------------------------------------------------------------------------
 const API_TIMEOUT_MS = 10_000; // axios timeout
 const CACHE_TTL_MS = 5 * 60 * 1000; // 5 minutes - votes cache freshness window
-const PINS_TTL_MS = 24 * 60 * 60 * 1000; // 24 hours - pins cache TTL
+const PINS_TTL_MS = 60 * 1000; // PIN resets should become visible promptly
 const MIN_REFRESH_INTERVAL_MS = 15 * 1000; // throttle manual refresh calls
 
 const VOTES_CACHE_KEY = 'fantasy:votesCache';
@@ -72,6 +72,7 @@ function upsertPinInCache(voter, rec) {
   map[voter] = { rec, ts: Date.now() };
   writePinsCache(map);
 }
+const hasStoredPin = (rec) => Boolean(rec?.salt && (rec?.pinHash || rec?.pinhash || rec?.hash));
 
 
 // Axios instance with sane defaults
@@ -106,7 +107,7 @@ const SEASON_START_ISO = '2026-09-09T17:20:00-07:00';
 const isOnline = () => (typeof navigator === 'undefined' ? true : navigator.onLine !== false);
 
 // League members (one person, one vote per motion)
-const members = [
+const FALLBACK_MEMBERS = [
   'Julio',
   'Callie',
   'Christian',
@@ -215,7 +216,7 @@ const getSeasonBucket = (now = new Date()) =>
 // ---------------------------------------------------------------------------
 // Current Motion (first vote)
 // ---------------------------------------------------------------------------
-const CURRENT_MOTION = {
+const FALLBACK_CURRENT_MOTION = {
   id: '2027-league-format',
   title: '2027 League Format',
   question:
@@ -238,6 +239,13 @@ const ARCHIVE_MOTION_TITLES = Object.freeze({
 });
 
 export default function Votes() {
+  const [leagueConfig, setLeagueConfig] = useState(null);
+  useEffect(() => {
+    fetch('/.netlify/functions/league-config').then((res) => res.ok ? res.json() : Promise.reject())
+      .then((data) => setLeagueConfig(data.config)).catch(() => {});
+  }, []);
+  const CURRENT_MOTION = leagueConfig?.currentMotion || FALLBACK_CURRENT_MOTION;
+  const members = leagueConfig?.members || FALLBACK_MEMBERS;
   // Offseason vs In-season
   const [now, setNow] = useState(new Date());
   const isOffseason = now < seasonStart;
@@ -246,12 +254,10 @@ export default function Votes() {
     return () => clearInterval(t);
   }, []);
 
-  // One-week voting window from this motion's creation
-  const VOTING_WINDOW_DAYS = 7;
-  const motionOpenAt = useMemo(() => parseDateLocalIfDateOnly(CURRENT_MOTION.createdAt), []);
+  const motionOpenAt = useMemo(() => parseDateLocalIfDateOnly(CURRENT_MOTION.createdAt), [CURRENT_MOTION.createdAt]);
   const motionDeadline = useMemo(
-    () => new Date(motionOpenAt.getTime() + VOTING_WINDOW_DAYS * 24 * 60 * 60 * 1000),
-    [motionOpenAt]
+    () => new Date(motionOpenAt.getTime() + Number(CURRENT_MOTION.windowHours || 168) * 60 * 60 * 1000),
+    [motionOpenAt, CURRENT_MOTION.windowHours]
   );
   // Motions must be opened no later than 3 days before season start, unless expedited
   const LATEST_MOTION_OPEN = useMemo(
@@ -260,7 +266,7 @@ export default function Votes() {
   );
   const motionOpenAllowed = useMemo(
     () => CURRENT_MOTION.expedited === true || parseDateLocalIfDateOnly(CURRENT_MOTION.createdAt) <= LATEST_MOTION_OPEN,
-    [LATEST_MOTION_OPEN]
+    [LATEST_MOTION_OPEN, CURRENT_MOTION.createdAt, CURRENT_MOTION.expedited]
   );
   const windowOpen = motionOpenAllowed && now >= motionOpenAt && now < motionDeadline;
   const remainingStr = useMemo(() => {
@@ -282,7 +288,7 @@ export default function Votes() {
   const [leagueMembers, setLeagueMembers] = useState([]);
   useEffect(() => {
     setLeagueMembers(members);
-  }, []);
+  }, [members.join('|')]);
   useEffect(() => {
     if (!leagueMembers.length) return;
     if (!leagueMembers.includes(voterName)) {
@@ -431,7 +437,7 @@ export default function Votes() {
   // Derived
   const motionVotes = useMemo(
     () => allVotes.filter((v) => v.motionId === CURRENT_MOTION.id),
-    [allVotes]
+    [allVotes, CURRENT_MOTION.id]
   );
 
   const currentBucket = CURRENT_MOTION.seasonBucket || getSeasonBucket(now);
@@ -483,6 +489,7 @@ export default function Votes() {
         total: 0,
         lastTimestamp: null,
         openAt: null, // track when the motion was proposed/opened
+        windowHours: Number(v.windowHours || (v.motionId === CURRENT_MOTION.id ? CURRENT_MOTION.windowHours : 72) || 72),
       };
 
       // Tally choices
@@ -507,8 +514,7 @@ export default function Votes() {
     arr.forEach((r) => {
       // Determine deadline from the motion's openAt
       const openAt = r.openAt ? new Date(r.openAt) : null;
-      const windowDays = r.motionId === CURRENT_MOTION.id ? 7 : 3;
-      const windowMs = windowDays * 24 * 60 * 60 * 1000;
+      const windowMs = Number(r.windowHours || 72) * 60 * 60 * 1000;
       const deadline = openAt ? new Date(openAt.getTime() + windowMs) : null;
       r.deadline = deadline;
 
@@ -529,7 +535,7 @@ export default function Votes() {
     });
     arr.sort((a, b) => (b.lastTimestamp?.getTime() || 0) - (a.lastTimestamp?.getTime() || 0));
     return arr;
-  }, [allVotes]);
+  }, [allVotes, CURRENT_MOTION.id, CURRENT_MOTION.createdAt, CURRENT_MOTION.windowHours]);
 
   const groupedResultNotificationKey = useMemo(
     () => groupedResults
@@ -597,7 +603,7 @@ export default function Votes() {
 
     if (cacheFresh) {
       setPinRecord(cached.rec);
-      setPinMode(cached.rec ? 'verify' : 'set');
+      setPinMode(hasStoredPin(cached.rec) ? 'verify' : 'set');
       return; // avoid network call
     }
 
@@ -614,7 +620,7 @@ export default function Votes() {
       .then((res) => {
         if (res.status === 304 && cached) {
           setPinRecord(cached.rec);
-          setPinMode(cached.rec ? 'verify' : 'set');
+          setPinMode(hasStoredPin(cached.rec) ? 'verify' : 'set');
           return;
         }
         const pinRows = extractRows(res.data);
@@ -622,7 +628,7 @@ export default function Votes() {
         const newEtag = res.headers?.etag || res.headers?.ETag || null;
         if (newEtag) pinsEtagMapRef.current[voterName] = newEtag;
         setPinRecord(rec);
-        setPinMode(rec ? 'verify' : 'set');
+        setPinMode(hasStoredPin(rec) ? 'verify' : 'set');
         upsertPinInCache(voterName, rec);
       })
       .catch((err) => {
@@ -630,7 +636,7 @@ export default function Votes() {
         // On error, prefer cached (even if stale) and default to set mode
         if (cached) {
           setPinRecord(cached.rec);
-          setPinMode(cached.rec ? 'verify' : 'set');
+          setPinMode(hasStoredPin(cached.rec) ? 'verify' : 'set');
         } else {
           setPinRecord(null);
           setPinMode('set');
@@ -682,6 +688,7 @@ export default function Votes() {
       // Also store these simple metadata fields on each row
       propesedBy: CURRENT_MOTION.proposedBy,
       dateProposed: CURRENT_MOTION.createdAt,
+      windowHours: Number(CURRENT_MOTION.windowHours || 168),
     };
 
     try {

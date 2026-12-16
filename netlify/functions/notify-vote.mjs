@@ -7,6 +7,7 @@ import {
   sheetOpsRows,
   validTestRequest,
 } from './_shared/notifications.mjs';
+import { readLeagueConfig } from './_shared/league-config.mjs';
 
 export default async (request) => {
   if (request.method !== 'POST') return json({ ok: false, error: 'Method Not Allowed' }, 405);
@@ -25,9 +26,10 @@ export default async (request) => {
     const motionId = String(body.motionId || '').trim();
     const seasonBucket = String(body.seasonBucket || '').trim();
     if (!motionId || !seasonBucket) return json({ ok: false, error: 'Invalid vote notification payload' }, 400);
-    const [votes, results] = await Promise.all([
+    const [votes, results, leagueConfig] = await Promise.all([
       sheetOpsRows(18, 'Votes', votesKey),
       sheetOpsRows(18, 'Results', votesKey),
+      readLeagueConfig(votesKey),
     ]);
     const matching = votes.filter((vote) => String(vote.motionId) === motionId && String(vote.seasonBucket) === seasonBucket);
     const yes = matching.filter((vote) => normalize(vote.choice) === 'yes').length;
@@ -37,7 +39,8 @@ export default async (request) => {
       const value = Date.parse(vote.dateProposed || vote.timestamp || '');
       return Number.isFinite(value) ? Math.min(earliest, value) : earliest;
     }, Infinity);
-    const closed = Number.isFinite(openedAt) && Date.now() >= openedAt + (3 * 24 * 60 * 60 * 1000);
+    const windowHours = Number(matching[0]?.windowHours || (motionId === leagueConfig.currentMotion?.id ? leagueConfig.currentMotion.windowHours : 72) || 72);
+    const closed = Number.isFinite(openedAt) && Date.now() >= openedAt + (windowHours * 60 * 60 * 1000);
     const outcome = yes >= 7 ? 'Passed' : no >= 7 ? 'Failed' : closed && yes > no ? 'Passed' : closed && no > yes ? 'Failed' : '';
     if (!outcome) return json({ ok: false, error: 'Vote is not decisively closed' }, 409);
 
