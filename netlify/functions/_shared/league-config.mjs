@@ -5,6 +5,7 @@ export const DEFAULT_CONFIG = {
   draftStart: '2026-08-15T09:30:00-07:00',
   draftTimeZone: 'America/Los_Angeles',
   members: DEFAULT_MEMBERS,
+  commissionerName: 'Kevin',
   duesSeason: '2026',
   venmoHandle: 'reny-carr',
   paidMembers: DEFAULT_MEMBERS.filter((name) => name !== 'River'),

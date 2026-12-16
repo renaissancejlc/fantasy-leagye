@@ -10,12 +10,12 @@ const patchRows = async (connectionId, apiKey, tab, match, updates) => {
   return response.json();
 };
 
-const authenticateAdmin = async (pin, votesKey, authMode) => {
+const authenticateAdmin = async (pin, votesKey, authMode, commissionerName) => {
   const pins = await sheetOpsRows(18, 'Pins', votesKey);
   const developerMode = authMode === 'developer';
-  const acceptedNames = developerMode ? ['reny', 'reny test'] : ['kevin', 'angelo'];
+  const acceptedNames = developerMode ? ['reny', 'reny test'] : [normalize(commissionerName || 'Kevin')];
   const record = pins.find((row) => acceptedNames.includes(normalize(row.voter)));
-  return pinMatches(String(pin || ''), record) ? (developerMode ? 'Reny' : 'Kevin') : '';
+  return pinMatches(String(pin || ''), record) ? (developerMode ? 'Reny' : commissionerName || 'Kevin') : '';
 };
 
 const slug = (value) => normalize(value).replace(/\s+/g, '-').slice(0, 60);
@@ -54,11 +54,24 @@ export default async (request) => {
     if (!votesKey || !draftKey) return json({ ok: false, error: 'Admin service is not configured' }, 503);
     const body = await readBody(request);
     const authMode = body.authMode === 'developer' ? 'developer' : 'commissioner';
-    const adminName = await authenticateAdmin(body.pin, votesKey, authMode);
-    if (!adminName) return json({ ok: false, error: `${authMode === 'developer' ? 'Reny' : 'Kevin'}’s PIN is incorrect` }, 401);
-    const action = String(body.action || 'status');
     let config = await readLeagueConfig(votesKey);
+    const adminName = await authenticateAdmin(body.pin, votesKey, authMode, config.commissionerName);
+    if (!adminName) return json({ ok: false, error: `${authMode === 'developer' ? 'Reny' : config.commissionerName || 'Commissioner'}’s PIN is incorrect` }, 401);
+    const action = String(body.action || 'status');
     if (action === 'status') return json({ ok: true, config, adminName });
+
+    if (action === 'assignCommissioner') {
+      if (authMode !== 'developer') return json({ ok: false, error: 'Only Reny’s developer access can change the commissioner' }, 403);
+      const requestedName = String(body.commissionerName || '').trim();
+      const commissionerName = config.members.find((name) => normalize(name) === normalize(requestedName));
+      if (!commissionerName) return json({ ok: false, error: 'Choose a current league member' }, 400);
+      const pins = await sheetOpsRows(18, 'Pins', votesKey);
+      const pinRecord = pins.find((row) => normalize(row.voter) === normalize(commissionerName));
+      if (!pinRecord?.salt || !pinRecord?.pinHash) return json({ ok: false, error: `${commissionerName} must create a PIN before becoming commissioner` }, 409);
+      config.commissionerName = commissionerName;
+      config = await writeLeagueConfig(votesKey, config, adminName);
+      return json({ ok: true, config, adminName, message: `${commissionerName} is now the commissioner` });
+    }
 
     if (action === 'saveVote') {
       const title = String(body.title || '').trim();
@@ -122,6 +135,7 @@ export default async (request) => {
       if (pinRecord) await patchRows(18, votesKey, 'Pins', { voter: pinRecord.voter }, { voter: newName, updatedAt: new Date().toISOString() });
       config.members = config.members.map((name) => normalize(name) === normalize(oldName) ? newName : name);
       config.paidMembers = (config.paidMembers || []).map((name) => normalize(name) === normalize(oldName) ? newName : name);
+      if (normalize(config.commissionerName) === normalize(oldName)) config.commissionerName = newName;
       config = await writeLeagueConfig(votesKey, config, adminName);
       return json({ ok: true, config, adminName, message: `${oldName} renamed to ${newName}` });
     }
