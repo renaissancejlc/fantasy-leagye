@@ -44,3 +44,12 @@ html {
 .site-title {
   font-family: 'Italiana', serif !important;
 }
+@keyframes commissioner-section-pulse {
+  0%, 100% { box-shadow: 0 0 0 3px rgba(163, 230, 53, .2), 0 0 45px rgba(163, 230, 53, .12); }
+  50% { box-shadow: 0 0 0 5px rgba(163, 230, 53, .42), 0 0 65px rgba(163, 230, 53, .24); }
+}
+
+.commissioner-section-highlight {
+  border-color: rgb(190 242 100) !important;
+  animation: commissioner-section-pulse .8s ease-in-out 2;
+}

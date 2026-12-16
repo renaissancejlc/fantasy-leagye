@@ -10,15 +10,41 @@ const patchRows = async (connectionId, apiKey, tab, match, updates) => {
   return response.json();
 };
 
-const requireCommissioner = async (pin, votesKey) => {
+const authenticateAdmin = async (pin, votesKey, authMode) => {
   const pins = await sheetOpsRows(18, 'Pins', votesKey);
-  // Temporary commissioner access. Accept the existing testing-row spelling
-  // while displaying the cleaner "Reny" name in the admin interface.
-  const record = pins.find((row) => ['reny', 'reny test'].includes(normalize(row.voter)));
-  return pinMatches(String(pin || ''), record);
+  const developerMode = authMode === 'developer';
+  const acceptedNames = developerMode ? ['reny', 'reny test'] : ['kevin', 'angelo'];
+  const record = pins.find((row) => acceptedNames.includes(normalize(row.voter)));
+  return pinMatches(String(pin || ''), record) ? (developerMode ? 'Reny' : 'Kevin') : '';
 };
 
 const slug = (value) => normalize(value).replace(/\s+/g, '-').slice(0, 60);
+
+export const zonedLocalToUtc = (localValue, timeZone) => {
+  if (!/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}$/.test(localValue)) throw new Error('Invalid local date and time');
+  new Intl.DateTimeFormat('en-US', { timeZone }).format(new Date()); // validates IANA zone
+  const [datePart, timePart] = localValue.split('T');
+  const [year, month, day] = datePart.split('-').map(Number);
+  const [hour, minute] = timePart.split(':').map(Number);
+  const target = Date.UTC(year, month - 1, day, hour, minute, 0);
+  let guess = target;
+  const formatter = new Intl.DateTimeFormat('en-US', {
+    timeZone, hour12: false, hourCycle: 'h23', year: 'numeric', month: '2-digit', day: '2-digit',
+    hour: '2-digit', minute: '2-digit', second: '2-digit',
+  });
+  for (let attempt = 0; attempt < 4; attempt += 1) {
+    const parts = Object.fromEntries(formatter.formatToParts(new Date(guess)).map((part) => [part.type, part.value]));
+    const shown = Date.UTC(Number(parts.year), Number(parts.month) - 1, Number(parts.day), Number(parts.hour), Number(parts.minute), Number(parts.second));
+    const correction = target - shown;
+    guess += correction;
+    if (correction === 0) break;
+  }
+  const verified = Object.fromEntries(formatter.formatToParts(new Date(guess)).map((part) => [part.type, part.value]));
+  if (Number(verified.year) !== year || Number(verified.month) !== month || Number(verified.day) !== day || Number(verified.hour) !== hour || Number(verified.minute) !== minute) {
+    throw new Error('Local time does not exist in this timezone');
+  }
+  return new Date(guess);
+};
 
 export default async (request) => {
   if (request.method !== 'POST') return json({ ok: false, error: 'Method Not Allowed' }, 405);
@@ -27,10 +53,12 @@ export default async (request) => {
     const draftKey = process.env.SHEETOPS_DRAFT_API_KEY;
     if (!votesKey || !draftKey) return json({ ok: false, error: 'Admin service is not configured' }, 503);
     const body = await readBody(request);
-    if (!(await requireCommissioner(body.pin, votesKey))) return json({ ok: false, error: 'Reny’s PIN is incorrect' }, 401);
+    const authMode = body.authMode === 'developer' ? 'developer' : 'commissioner';
+    const adminName = await authenticateAdmin(body.pin, votesKey, authMode);
+    if (!adminName) return json({ ok: false, error: `${authMode === 'developer' ? 'Reny' : 'Kevin'}’s PIN is incorrect` }, 401);
     const action = String(body.action || 'status');
     let config = await readLeagueConfig(votesKey);
-    if (action === 'status') return json({ ok: true, config });
+    if (action === 'status') return json({ ok: true, config, adminName });
 
     if (action === 'saveVote') {
       const title = String(body.title || '').trim();
@@ -49,16 +77,20 @@ export default async (request) => {
         choiceLabels: { Yes: String(body.yesLabel || 'Yes').trim() || 'Yes', No: String(body.noLabel || 'No').trim() || 'No', Abstain: 'Abstain' },
         expedited: Boolean(body.expedited),
       };
-      config = await writeLeagueConfig(votesKey, config);
-      return json({ ok: true, config, message: 'Vote published' });
+      config = await writeLeagueConfig(votesKey, config, adminName);
+      return json({ ok: true, config, adminName, message: 'Vote published' });
     }
 
     if (action === 'saveDraft') {
-      const draftStart = String(body.draftStart || '');
-      if (Number.isNaN(new Date(draftStart).getTime())) return json({ ok: false, error: 'Enter a valid draft date and time' }, 400);
-      config.draftStart = new Date(draftStart).toISOString();
-      config = await writeLeagueConfig(votesKey, config);
-      return json({ ok: true, config, message: 'Draft start updated' });
+      const draftLocalDateTime = String(body.draftLocalDateTime || '');
+      const draftTimeZone = String(body.draftTimeZone || 'America/Los_Angeles');
+      let draftStart;
+      try { draftStart = zonedLocalToUtc(draftLocalDateTime, draftTimeZone); }
+      catch { return json({ ok: false, error: 'Enter a valid draft date, time, and timezone' }, 400); }
+      config.draftStart = draftStart.toISOString();
+      config.draftTimeZone = draftTimeZone;
+      config = await writeLeagueConfig(votesKey, config, adminName);
+      return json({ ok: true, config, adminName, message: 'Draft start updated' });
     }
 
     if (action === 'renameMember') {
@@ -73,8 +105,8 @@ export default async (request) => {
       const pinRecord = pinRows.find((row) => normalize(row.voter) === normalize(oldName));
       if (pinRecord) await patchRows(18, votesKey, 'Pins', { voter: pinRecord.voter }, { voter: newName, updatedAt: new Date().toISOString() });
       config.members = config.members.map((name) => normalize(name) === normalize(oldName) ? newName : name);
-      config = await writeLeagueConfig(votesKey, config);
-      return json({ ok: true, config, message: `${oldName} renamed to ${newName}` });
+      config = await writeLeagueConfig(votesKey, config, adminName);
+      return json({ ok: true, config, adminName, message: `${oldName} renamed to ${newName}` });
     }
 
     if (action === 'resetPin') {

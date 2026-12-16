@@ -3,6 +3,7 @@ import { appendSheetOpsRow, normalize, sheetOpsRows } from './notifications.mjs'
 export const DEFAULT_MEMBERS = ['River', 'Julio', 'Callie', 'Kevin', 'Dustin', 'Raphy', 'Daisy', 'Tariq', 'Dad', 'Christian', 'Utsav', 'Simon'];
 export const DEFAULT_CONFIG = {
   draftStart: '2026-08-15T09:30:00-07:00',
+  draftTimeZone: 'America/Los_Angeles',
   members: DEFAULT_MEMBERS,
   currentMotion: {
     id: '2027-league-format', title: '2027 League Format',
