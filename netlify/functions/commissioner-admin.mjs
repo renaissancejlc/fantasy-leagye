@@ -70,6 +70,7 @@ export default async (request) => {
       const windowDays = body.windowDays != null ? Number(body.windowDays) : Number(body.windowHours) / 24;
       const windowHours = windowDays * 24;
       if (!title || !question || !seasonBucket) return json({ ok: false, error: 'Vote name, details, and season are required' }, 400);
+      if (!config.members.some((name) => normalize(name) === normalize(proposedBy))) return json({ ok: false, error: 'Proposed by must be a current league member' }, 400);
       if (!Number.isInteger(windowDays) || windowDays < 1 || windowDays > 90) return json({ ok: false, error: 'Voting window must be between 1 and 90 whole days' }, 400);
       const createdAt = new Date().toISOString();
       config.currentMotion = {

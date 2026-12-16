@@ -1,6 +1,6 @@
 import React, { useState, useEffect, useRef } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
-import { Search, Trash2, Book } from 'lucide-react';
+import { Search, Trash2, Book, ShieldCheck } from 'lucide-react';
 
 // Helper hook to get previous value
 function usePrevious(value) {
@@ -67,18 +67,23 @@ export default function NavBar() {
             </Link>
           </div>
 
-          {/* Hamburger for mobile */}
-          <button
-            className="md:hidden focus:outline-none"
-            onClick={() => setMobileOpen(prev => !prev)}
-            aria-label="Toggle navigation menu"
-          >
-            <div className="space-y-1">
-              <span className="block w-6 h-0.5 bg-white"></span>
-              <span className="block w-6 h-0.5 bg-white"></span>
-              <span className="block w-6 h-0.5 bg-white"></span>
-            </div>
-          </button>
+          {/* Mobile utilities */}
+          <div className="flex items-center gap-4 md:hidden">
+            <Link to="/comissioner" aria-label="Commissioner access" title="Commissioner access" className="group text-zinc-500 transition hover:text-lime-400">
+              <ShieldCheck className="h-5 w-5 transition group-hover:drop-shadow-[0_0_8px_rgba(163,230,53,.8)]" />
+            </Link>
+            <button
+              className="focus:outline-none"
+              onClick={() => setMobileOpen(prev => !prev)}
+              aria-label="Toggle navigation menu"
+            >
+              <div className="space-y-1">
+                <span className="block w-6 h-0.5 bg-white"></span>
+                <span className="block w-6 h-0.5 bg-white"></span>
+                <span className="block w-6 h-0.5 bg-white"></span>
+              </div>
+            </button>
+          </div>
 
           <div className="hidden md:flex gap-8 text-sm font-semibold uppercase tracking-widest">
             <Link to="/" className="hover:text-lime-400 transition-colors">Home</Link>
@@ -86,6 +91,9 @@ export default function NavBar() {
             <Link to="/draft" className="hover:text-lime-400 transition-colors">Draft</Link>
             <Link to="/history" className="hover:text-lime-400 transition-colors">History</Link>
             <Link to="/prize" className="hover:text-lime-400 transition-colors">Prize</Link>
+            <Link to="/comissioner" aria-label="Commissioner access" title="Commissioner access" className="group text-zinc-500 transition hover:text-lime-400">
+              <ShieldCheck className="h-5 w-5 transition group-hover:drop-shadow-[0_0_8px_rgba(163,230,53,.8)]" />
+            </Link>
           </div>
 
           {/* Search temporarily disabled
