@@ -11,8 +11,8 @@ const VOTES_CONNECTION_ID = 18;
 const ROUNDS = 3;
 const PICK_WINDOW_MINUTES = 12 * 60;
 const ACTIVE_TIME_ZONE = 'America/Los_Angeles';
-const ACTIVE_START_HOUR = 8;
-const ACTIVE_END_HOUR = 23;
+const DEFAULT_ACTIVE_START_MINUTES = 8 * 60;
+const DEFAULT_ACTIVE_END_MINUTES = 23 * 60;
 const DRAFT_START = new Date('2026-08-15T09:30:00-07:00');
 const TEAM_ORDER = ['River', 'Julio', 'Callie', 'Kevin', 'Dustin', 'Raphy', 'Daisy', 'Tariq', 'Dad', 'Christian', 'Utsav', 'Simon'];
 const DISCORD_USER_IDS = Object.freeze({
@@ -29,9 +29,9 @@ const getTeamField = (rows) => {
     || keys.find((key) => !/^round\s+\d+$/i.test(key));
 };
 
-const getTimeZoneParts = (date) => {
+const getTimeZoneParts = (date, timeZone = ACTIVE_TIME_ZONE) => {
   const formatter = new Intl.DateTimeFormat('en-US', {
-    timeZone: ACTIVE_TIME_ZONE,
+    timeZone,
     hour12: false,
     hourCycle: 'h23',
     year: 'numeric', month: '2-digit', day: '2-digit',
@@ -48,11 +48,11 @@ const getTimeZoneParts = (date) => {
   }, {});
 };
 
-const localPartsToDate = (parts) => {
+const localPartsToDate = (parts, timeZone = ACTIVE_TIME_ZONE) => {
   const target = Date.UTC(parts.year, parts.month - 1, parts.day, parts.hour || 0, parts.minute || 0, parts.second || 0);
   let guess = target;
   for (let attempt = 0; attempt < 4; attempt += 1) {
-    const shown = getTimeZoneParts(new Date(guess));
+    const shown = getTimeZoneParts(new Date(guess), timeZone);
     const shownAsUtc = Date.UTC(shown.year, shown.month - 1, shown.day, shown.hour || 0, shown.minute || 0, shown.second || 0);
     const correction = target - shownAsUtc;
     guess += correction;
@@ -61,25 +61,25 @@ const localPartsToDate = (parts) => {
   return new Date(guess);
 };
 
-export const computeActiveDeadline = (startDate, minutes = PICK_WINDOW_MINUTES) => {
+export const computeActiveDeadline = (startDate, minutes = PICK_WINDOW_MINUTES, timeZone = ACTIVE_TIME_ZONE, activeStartMinutes = DEFAULT_ACTIVE_START_MINUTES, activeEndMinutes = DEFAULT_ACTIVE_END_MINUTES) => {
   let cursor = new Date(startDate);
   let remainingMs = minutes * 60_000;
   for (let guard = 0; remainingMs > 0 && guard < 1000; guard += 1) {
-    const parts = getTimeZoneParts(cursor);
-    const start = localPartsToDate({ ...parts, hour: ACTIVE_START_HOUR, minute: 0, second: 0 });
-    const end = localPartsToDate({ ...parts, hour: ACTIVE_END_HOUR, minute: 0, second: 0 });
+    const parts = getTimeZoneParts(cursor, timeZone);
+    const start = localPartsToDate({ ...parts, hour: Math.floor(activeStartMinutes / 60), minute: activeStartMinutes % 60, second: 0 }, timeZone);
+    const end = localPartsToDate({ ...parts, hour: Math.floor(activeEndMinutes / 60), minute: activeEndMinutes % 60, second: 0 }, timeZone);
     if (cursor < start) {
       cursor = start;
       continue;
     }
     if (cursor >= end) {
-      cursor = localPartsToDate({ ...parts, day: parts.day + 1, hour: ACTIVE_START_HOUR, minute: 0, second: 0 });
+      cursor = localPartsToDate({ ...parts, day: parts.day + 1, hour: Math.floor(activeStartMinutes / 60), minute: activeStartMinutes % 60, second: 0 }, timeZone);
       continue;
     }
     const availableMs = end.getTime() - cursor.getTime();
     if (remainingMs <= availableMs) return new Date(cursor.getTime() + remainingMs);
     remainingMs -= availableMs;
-    cursor = localPartsToDate({ ...parts, day: parts.day + 1, hour: ACTIVE_START_HOUR, minute: 0, second: 0 });
+    cursor = localPartsToDate({ ...parts, day: parts.day + 1, hour: Math.floor(activeStartMinutes / 60), minute: activeStartMinutes % 60, second: 0 }, timeZone);
   }
   return cursor;
 };
@@ -160,8 +160,16 @@ export default async () => {
       sheetOpsRows(VOTES_CONNECTION_ID, 'Results', votesKey),
       readLeagueConfig(votesKey),
     ]);
-    const teamOrder = leagueConfig.members?.length ? leagueConfig.members : TEAM_ORDER;
+    const teamOrder = leagueConfig.draftOrder?.length
+      ? leagueConfig.draftOrder
+      : leagueConfig.members?.length
+        ? leagueConfig.members
+        : TEAM_ORDER;
     const draftStart = new Date(leagueConfig.draftStart || DRAFT_START);
+    const pickWindowMinutes = Math.max(15, Number(leagueConfig.pickWindowHours || 12) * 60);
+    const activeStartMinutes = Number.isInteger(Number(leagueConfig.draftActiveStartMinutes)) ? Number(leagueConfig.draftActiveStartMinutes) : DEFAULT_ACTIVE_START_MINUTES;
+    const activeEndMinutes = Number.isInteger(Number(leagueConfig.draftActiveEndMinutes)) ? Number(leagueConfig.draftActiveEndMinutes) : DEFAULT_ACTIVE_END_MINUTES;
+    const activeTimeZone = leagueConfig.draftTimeZone || ACTIVE_TIME_ZONE;
 
     // Retry Discord for an automatic pass that was written successfully during
     // a prior run but whose notification failed afterward.
@@ -189,7 +197,7 @@ export default async () => {
       await appendSheetOpsRow(DRAFT_CONNECTION_ID, 'DraftLog', {
         pickNumber, round, team, pick: 'PASS', status: 'PASSED',
         submittedAt: intent.intendedAt || new Date().toISOString(),
-        windowHours: PICK_WINDOW_MINUTES / 60,
+        windowHours: pickWindowMinutes / 60,
         source: 'AUTO-PASS',
       }, draftKey);
       logs.push({ pickNumber, round, team, source: 'AUTO-PASS' });
@@ -210,7 +218,7 @@ export default async () => {
       clockStart = previousLogs[0];
     }
 
-    const deadline = computeActiveDeadline(clockStart);
+    const deadline = computeActiveDeadline(clockStart, pickWindowMinutes, activeTimeZone, activeStartMinutes, activeEndMinutes);
     if (Date.now() < deadline.getTime()) return new Response(`Pick ${state.pickNumber} is not expired`);
 
     // Re-read immediately before mutation and require the same empty pick. The
@@ -243,7 +251,7 @@ export default async () => {
       pick: 'PASS',
       status: 'PASSED',
       submittedAt,
-      windowHours: PICK_WINDOW_MINUTES / 60,
+      windowHours: pickWindowMinutes / 60,
       source: 'AUTO-PASS',
     }, draftKey);
     await announcePass({ webhook, votesKey, resultRows, ...state, teamOrder });

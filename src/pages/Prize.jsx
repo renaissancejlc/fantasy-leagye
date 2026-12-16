@@ -19,14 +19,15 @@ const fallbackMembers = [
 ];
 
 export default function Prize() {
-  const [duesConfig, setDuesConfig] = useState({ members: fallbackMembers, paidMembers: fallbackMembers.filter((name) => name !== 'River'), duesSeason: '2026', venmoHandle: 'reny-carr' });
+  const [duesConfig, setDuesConfig] = useState({ members: fallbackMembers, paidMembers: fallbackMembers.filter((name) => name !== 'River'), duesSeason: '2026', venmoHandle: 'reny-carr', prizeDistribution: { season: '2027', firstPlace: 60, secondPlace: 25, thirdPlace: 15 } });
   useEffect(() => {
     fetch('/.netlify/functions/league-config').then((res) => res.ok ? res.json() : Promise.reject())
-      .then(({ config }) => setDuesConfig({ members: config.members || fallbackMembers, paidMembers: config.paidMembers || [], duesSeason: config.duesSeason || '2026', venmoHandle: config.venmoHandle || 'reny-carr' }))
+      .then(({ config }) => setDuesConfig({ members: config.members || fallbackMembers, paidMembers: config.paidMembers || [], duesSeason: config.duesSeason || '2026', venmoHandle: config.venmoHandle || 'reny-carr', prizeDistribution: config.prizeDistribution || { season: '2027', firstPlace: 60, secondPlace: 25, thirdPlace: 15 } }))
       .catch(() => {});
   }, []);
   const members = duesConfig.members;
   const paidSet = new Set(duesConfig.paidMembers);
+  const prizeDistribution = duesConfig.prizeDistribution;
   return (
     <div className="bg-black text-white min-h-screen font-sans">
       <NavBar />
@@ -90,31 +91,31 @@ export default function Prize() {
           </div>
         </div>
 
-        <h2 className="text-2xl font-bold uppercase text-white mb-5 mt-16 flex items-center gap-2"><Trophy size={22} /> 2026 Prize Distribution</h2>
+        <h2 className="text-2xl font-bold uppercase text-white mb-5 mt-16 flex items-center gap-2"><Trophy size={22} /> {prizeDistribution.season} Prize Distribution</h2>
         <p className="text-gray-400 mb-7">
           Cash payouts are based on the final eligible prize pool after trophy, ring, plaque, engraving, and other approved league-award expenses.
         </p>
         <div className="grid gap-4 md:grid-cols-3">
           <div className="relative overflow-hidden rounded-2xl border-2 border-lime-400/60 bg-gradient-to-b from-lime-500/15 to-zinc-950 p-6 shadow-[0_16px_40px_rgba(163,230,53,0.12)]">
             <div className="text-xs font-black uppercase tracking-[0.25em] text-lime-300">1st Place</div>
-            <div className="mt-3 text-4xl font-black text-white">60%</div>
+            <div className="mt-3 text-4xl font-black text-white">{prizeDistribution.firstPlace}%</div>
             <p className="mt-4 text-sm leading-relaxed text-gray-300">
               League champion cash payout, the championship trophy or ring, and the champion’s name engraved on the league plaque.
             </p>
           </div>
           <div className="rounded-2xl border border-zinc-500/60 bg-gradient-to-b from-zinc-700/20 to-zinc-950 p-6">
             <div className="text-xs font-black uppercase tracking-[0.25em] text-zinc-300">2nd Place</div>
-            <div className="mt-3 text-4xl font-black text-white">25%</div>
+            <div className="mt-3 text-4xl font-black text-white">{prizeDistribution.secondPlace}%</div>
             <p className="mt-4 text-sm leading-relaxed text-gray-400">Runner-up cash payout from the final prize pool.</p>
           </div>
           <div className="rounded-2xl border border-amber-600/50 bg-gradient-to-b from-amber-800/15 to-zinc-950 p-6">
             <div className="text-xs font-black uppercase tracking-[0.25em] text-amber-400">3rd Place</div>
-            <div className="mt-3 text-4xl font-black text-white">15%</div>
+            <div className="mt-3 text-4xl font-black text-white">{prizeDistribution.thirdPlace}%</div>
             <p className="mt-4 text-sm leading-relaxed text-gray-400">Third-place cash payout from the final prize pool.</p>
           </div>
         </div>
         <p className="mt-4 text-xs text-gray-500">
-          Final dollar amounts are calculated after the payment deadline and award expenses are confirmed; the 60/25/15 percentages remain the same.
+          Final dollar amounts are calculated after the payment deadline and award expenses are confirmed; the percentages above determine each place’s share of the final prize pot.
         </p>
 
         <h2 className="text-2xl font-bold uppercase text-white mb-4 mt-16 flex items-center gap-2"><DollarSign size={22} /> League Dues</h2>

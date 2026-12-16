@@ -1,9 +1,22 @@
-import React from 'react';
+import React, { useEffect, useState } from 'react';
 import NavBar from '../components/NavBar';
 import Footer from '../components/Footer';
 import { Package, Target, BarChart2, Repeat, CalendarDays, Crown, FlaskConical, DollarSign, Users } from 'lucide-react';
 
 export default function Rules() {
+  const [draftConfig, setDraftConfig] = useState({ draftStart: '2026-08-15T09:30:00-07:00', draftTimeZone: 'America/Los_Angeles', pickWindowHours: 12, draftActiveStartMinutes: 480, draftActiveEndMinutes: 1380 });
+  useEffect(() => {
+    fetch('/.netlify/functions/league-config').then((response) => response.ok ? response.json() : Promise.reject())
+      .then(({ config }) => setDraftConfig((current) => ({ ...current, ...config })))
+      .catch(() => {});
+  }, []);
+  const draftDate = new Date(draftConfig.draftStart);
+  const draftDateLabel = Number.isFinite(draftDate.getTime()) ? new Intl.DateTimeFormat(undefined, { dateStyle: 'full', timeStyle: 'short', timeZone: draftConfig.draftTimeZone }).format(draftDate) : 'the scheduled draft time';
+  const formatClockTime = (minutes) => {
+    const value = Number(minutes);
+    const hour = Math.floor(value / 60);
+    return `${hour % 12 || 12}:${String(value % 60).padStart(2, '0')} ${hour < 12 ? 'AM' : 'PM'}`;
+  };
   return (
     <div className="bg-black text-white min-h-screen font-sans">
       <NavBar />
@@ -20,7 +33,7 @@ export default function Rules() {
             <p className="text-sm sm:text-base leading-relaxed text-gray-300">
               The league has <strong>12 teams</strong> and uses a <strong>full-keeper format</strong>. The 2026 draft is an optional, <strong>three-round rookie-only draft</strong> using a fixed standard order—not a snake draft. The same order repeats in every round.
               <br /><br />
-              The draft begins on <strong>Saturday, August 15 at 9:30 AM PT</strong>. Every picker has <strong>12 active hours</strong> to select a rookie or pass, with the clock paused nightly from <strong>11:00 PM to 8:00 AM Pacific</strong>. Picks are submitted through the draft page and announced in Discord.
+              The draft begins on <strong>{draftDateLabel}</strong>. Every picker has <strong>{draftConfig.pickWindowHours || 12} active hours</strong> to select a rookie or pass. The clock runs daily from <strong>{formatClockTime(draftConfig.draftActiveStartMinutes ?? 480)} to {formatClockTime(draftConfig.draftActiveEndMinutes ?? 1380)}</strong> in the configured draft timezone and pauses outside that window. Picks are submitted through the draft page and announced in Discord.
             </p>
           </div>
 

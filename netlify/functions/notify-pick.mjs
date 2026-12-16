@@ -8,6 +8,7 @@ import {
   sheetOpsRows,
   validTestRequest,
 } from './_shared/notifications.mjs';
+import { readLeagueConfig } from './_shared/league-config.mjs';
 
 const pinVoterNames = (team) => normalize(team) === 'kevin' ? ['kevin', 'angelo'] : [normalize(team)];
 const DISCORD_USER_IDS = Object.freeze({
@@ -56,17 +57,19 @@ export default async (request) => {
       return json({ ok: false, error: 'Invalid notification payload' }, 400);
     }
 
-    const [draftRows, pinRows, logRows, resultRows] = await Promise.all([
+    const [draftRows, pinRows, logRows, resultRows, leagueConfig] = await Promise.all([
       sheetOpsRows(17, 'Draft', draftKey),
       sheetOpsRows(18, 'Pins', votesKey),
       sheetOpsRows(17, 'DraftLog', draftKey),
       sheetOpsRows(18, 'Results', votesKey),
+      readLeagueConfig(votesKey),
     ]);
     const teamField = Object.keys(draftRows[0] || {}).find((key) => key.toLowerCase() === 'player')
       || Object.keys(draftRows[0] || {}).find((key) => key.toLowerCase() === 'draftl')
       || Object.keys(draftRows[0] || {}).find((key) => !/^round\s+\d+$/i.test(key));
     const draftRow = draftRows.find((row) => normalize(row?.[teamField]) === normalize(team));
-    const teamIndex = draftRows.indexOf(draftRow);
+    const draftOrder = leagueConfig.draftOrder?.length ? leagueConfig.draftOrder : draftRows.map((row) => row?.[teamField]).filter(Boolean);
+    const teamIndex = draftOrder.findIndex((name) => normalize(name) === normalize(team));
     const expectedPickNumber = (round - 1) * draftRows.length + teamIndex + 1;
     const sheetPick = String(draftRow?.[`Round ${round}`] || '').trim();
     if (!draftRow || pickNumber !== expectedPickNumber || normalize(sheetPick) !== normalize(pick)) {
@@ -88,7 +91,7 @@ export default async (request) => {
     const action = status === 'PASSED' ? `**${team}** passes.` : `**${team}** selects **${pick}**.`;
     const totalDraftPicks = draftRows.length * 3;
     const draftComplete = totalDraftPicks > 0 && expectedPickNumber === totalDraftPicks;
-    const nextTeam = draftComplete ? '' : String(draftRows[(teamIndex + 1) % draftRows.length]?.[teamField] || '').trim();
+    const nextTeam = draftComplete ? '' : String(draftOrder[(teamIndex + 1) % draftOrder.length] || '').trim();
     const nextUserId = DISCORD_USER_IDS[normalize(nextTeam)] || '';
     const followUp = draftComplete
       ? '\n🏁 **Draft complete!** All three rounds are finished.'

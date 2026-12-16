@@ -5,10 +5,16 @@ export const DEFAULT_CONFIG = {
   draftStart: '2026-08-15T09:30:00-07:00',
   draftTimeZone: 'America/Los_Angeles',
   members: DEFAULT_MEMBERS,
+  draftOrder: DEFAULT_MEMBERS,
+  draftOrderSeason: '2026',
+  pickWindowHours: 12,
+  draftActiveStartMinutes: 8 * 60,
+  draftActiveEndMinutes: 23 * 60,
   commissionerName: 'Kevin',
   duesSeason: '2026',
   venmoHandle: 'reny-carr',
   paidMembers: DEFAULT_MEMBERS.filter((name) => name !== 'River'),
+  prizeDistribution: { season: '2027', firstPlace: 60, secondPlace: 25, thirdPlace: 15 },
   currentMotion: {
     id: '2027-league-format', title: '2027 League Format',
     question: 'Should the 2027 season use a keeper-league format or a non-keeper format? If keeper league wins, we will hold a separate follow-up vote to determine how many players each team may keep.',
@@ -27,7 +33,11 @@ export const readLeagueConfig = async (key) => {
     return {
       ...structuredClone(DEFAULT_CONFIG), ...stored,
       members: Array.isArray(stored.members) && stored.members.length ? stored.members : DEFAULT_MEMBERS,
-      currentMotion: { ...DEFAULT_CONFIG.currentMotion, ...(stored.currentMotion || {}) },
+      draftOrder: Array.isArray(stored.draftOrder) && stored.draftOrder.length ? stored.draftOrder : (Array.isArray(stored.members) && stored.members.length ? stored.members : DEFAULT_MEMBERS),
+      prizeDistribution: { ...DEFAULT_CONFIG.prizeDistribution, ...(stored.prizeDistribution || {}) },
+      currentMotion: stored.currentMotion === null
+        ? null
+        : { ...DEFAULT_CONFIG.currentMotion, ...(stored.currentMotion || {}) },
     };
   } catch {
     return structuredClone(DEFAULT_CONFIG);

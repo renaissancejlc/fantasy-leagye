@@ -15,12 +15,26 @@ export async function readBody(request) {
 }
 
 export async function sheetOpsRows(connectionId, tab, apiKey) {
-  const response = await fetch(`https://api.sheetops.app/v1/connections/${connectionId}/rows?tab=${encodeURIComponent(tab)}`, {
-    headers: { Authorization: `Bearer ${apiKey}` },
-  });
-  if (!response.ok) throw new Error(`SheetOps returned ${response.status}`);
-  const data = await response.json();
-  return Array.isArray(data) ? data : (data.rows || data.data || []);
+  let lastError;
+  for (let attempt = 0; attempt < 3; attempt += 1) {
+    try {
+      const response = await fetch(`https://api.sheetops.app/v1/connections/${connectionId}/rows?tab=${encodeURIComponent(tab)}`, {
+        headers: { Authorization: `Bearer ${apiKey}` },
+      });
+      if (response.ok) {
+        const data = await response.json();
+        return Array.isArray(data) ? data : (data.rows || data.data || []);
+      }
+      lastError = new Error(`SheetOps returned ${response.status}`);
+      lastError.retryable = response.status >= 500 || response.status === 429;
+      if (!lastError.retryable) throw lastError;
+    } catch (error) {
+      lastError = error;
+      if (error.retryable === false || attempt === 2) throw error;
+    }
+    await new Promise((resolve) => setTimeout(resolve, 150 * (2 ** attempt)));
+  }
+  throw lastError || new Error('SheetOps request failed');
 }
 
 export async function appendSheetOpsRow(connectionId, tab, row, apiKey) {

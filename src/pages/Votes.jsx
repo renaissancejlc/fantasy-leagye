@@ -216,20 +216,11 @@ const getSeasonBucket = (now = new Date()) =>
 // ---------------------------------------------------------------------------
 // Current Motion (first vote)
 // ---------------------------------------------------------------------------
-const FALLBACK_CURRENT_MOTION = {
-  id: '2027-league-format',
-  title: '2027 League Format',
-  question:
-    'Should the 2027 season use a keeper-league format or a non-keeper format? If keeper league wins, we will hold a separate follow-up vote to determine how many players each team may keep.',
-  createdAt: '2026-08-19T09:30:00-07:00',
-  proposedBy: 'Simon',
-  seasonBucket: '2027',
-  choiceLabels: {
-    Yes: 'Keeper League',
-    No: 'Non-Keeper League',
-    Abstain: 'Abstain',
-  },
-  expedited: false, // allow if opened within 3 days of kickoff
+const NO_ACTIVE_MOTION = {
+  id: '', title: 'No Active Vote',
+  question: 'There is no active league vote right now. Check back when the commissioner publishes the next motion.',
+  createdAt: '1970-01-01T00:00:00.000Z', proposedBy: 'Commissioner', seasonBucket: '', windowHours: 0,
+  choiceLabels: { Yes: 'Yes', No: 'No', Abstain: 'Abstain' }, expedited: false,
 };
 
 // Presentation-only aliases keep archived rows readable without changing the
@@ -240,14 +231,24 @@ const ARCHIVE_MOTION_TITLES = Object.freeze({
 
 export default function Votes() {
   const [leagueConfig, setLeagueConfig] = useState(null);
+  const [now, setNow] = useState(new Date());
   useEffect(() => {
-    fetch('/.netlify/functions/league-config').then((res) => res.ok ? res.json() : Promise.reject())
-      .then((data) => setLeagueConfig(data.config)).catch(() => {});
+    let active = true;
+    const refreshConfig = () => fetch('/.netlify/functions/league-config', { cache: 'no-store' }).then((res) => res.ok ? res.json() : Promise.reject())
+      .then((data) => { if (active) setLeagueConfig(data.config); }).catch(() => {});
+    refreshConfig();
+    const timer = setInterval(refreshConfig, 30_000);
+    return () => { active = false; clearInterval(timer); };
   }, []);
-  const CURRENT_MOTION = leagueConfig?.currentMotion || FALLBACK_CURRENT_MOTION;
+  const configuredMotion = leagueConfig?.currentMotion;
+  const configuredMotionOpenAt = configuredMotion?.createdAt ? parseDateLocalIfDateOnly(configuredMotion.createdAt) : null;
+  const configuredMotionDeadline = configuredMotionOpenAt
+    ? new Date(configuredMotionOpenAt.getTime() + Number(configuredMotion.windowHours || 168) * 60 * 60 * 1000)
+    : null;
+  const hasActiveMotion = Boolean(configuredMotion?.id && configuredMotionDeadline && now < configuredMotionDeadline);
+  const CURRENT_MOTION = hasActiveMotion ? configuredMotion : NO_ACTIVE_MOTION;
   const members = leagueConfig?.members || FALLBACK_MEMBERS;
   // Offseason vs In-season
-  const [now, setNow] = useState(new Date());
   const isOffseason = now < seasonStart;
   useEffect(() => {
     const t = setInterval(() => setNow(new Date()), 1000);
@@ -265,8 +266,8 @@ export default function Votes() {
     []
   );
   const motionOpenAllowed = useMemo(
-    () => CURRENT_MOTION.expedited === true || parseDateLocalIfDateOnly(CURRENT_MOTION.createdAt) <= LATEST_MOTION_OPEN,
-    [LATEST_MOTION_OPEN, CURRENT_MOTION.createdAt, CURRENT_MOTION.expedited]
+    () => hasActiveMotion && (CURRENT_MOTION.expedited === true || parseDateLocalIfDateOnly(CURRENT_MOTION.createdAt) <= LATEST_MOTION_OPEN),
+    [hasActiveMotion, LATEST_MOTION_OPEN, CURRENT_MOTION.createdAt, CURRENT_MOTION.expedited]
   );
   const windowOpen = motionOpenAllowed && now >= motionOpenAt && now < motionDeadline;
   const remainingStr = useMemo(() => {
@@ -435,9 +436,13 @@ export default function Votes() {
   }, []);
 
   // Derived
+  const visibleVotes = useMemo(() => {
+    const deleted = new Set((leagueConfig?.deletedMotions || []).map((item) => `${item.id}__${item.seasonBucket}`));
+    return allVotes.filter((vote) => !deleted.has(`${vote.motionId}__${vote.seasonBucket}`));
+  }, [allVotes, leagueConfig?.deletedMotions]);
   const motionVotes = useMemo(
-    () => allVotes.filter((v) => v.motionId === CURRENT_MOTION.id),
-    [allVotes, CURRENT_MOTION.id]
+    () => visibleVotes.filter((v) => v.motionId === CURRENT_MOTION.id),
+    [visibleVotes, CURRENT_MOTION.id]
   );
 
   const currentBucket = CURRENT_MOTION.seasonBucket || getSeasonBucket(now);
@@ -477,7 +482,7 @@ export default function Votes() {
   // Archive: group by motion + season, show totals (not individual votes)
   const groupedResults = useMemo(() => {
     const map = new Map();
-    for (const v of allVotes) {
+    for (const v of visibleVotes) {
       const key = `${v.motionId}__${v.seasonBucket}`;
       const existing = map.get(key) || {
         motionId: v.motionId,
@@ -535,7 +540,7 @@ export default function Votes() {
     });
     arr.sort((a, b) => (b.lastTimestamp?.getTime() || 0) - (a.lastTimestamp?.getTime() || 0));
     return arr;
-  }, [allVotes, CURRENT_MOTION.id, CURRENT_MOTION.createdAt, CURRENT_MOTION.windowHours]);
+  }, [visibleVotes, CURRENT_MOTION.id, CURRENT_MOTION.createdAt, CURRENT_MOTION.windowHours]);
 
   const groupedResultNotificationKey = useMemo(
     () => groupedResults
@@ -674,6 +679,7 @@ export default function Votes() {
 
   const submitVote = async (e) => {
     e.preventDefault();
+    if (!hasActiveMotion) { setError('This vote is no longer active.'); return; }
     if (!voterName || !pendingChoice) return;
     if (hasVotedThisMotion) return;
     if (!isOffseason) return; // hard lock in-season
@@ -705,6 +711,17 @@ export default function Votes() {
           return;
         }
         await createOrUpdatePin(voterName, newPin);
+      }
+
+      // Recheck the authoritative motion immediately before writing. This
+      // blocks submissions from tabs that were left open when a vote was removed.
+      const configResponse = await fetch('/.netlify/functions/league-config', { cache: 'no-store' });
+      const freshConfig = configResponse.ok ? (await configResponse.json()).config : null;
+      const wasDeleted = (freshConfig?.deletedMotions || []).some((item) => String(item.id) === String(CURRENT_MOTION.id) && String(item.seasonBucket) === String(payload.seasonBucket));
+      if (!freshConfig || wasDeleted || String(freshConfig.currentMotion?.id || '') !== String(CURRENT_MOTION.id)) {
+        setLeagueConfig(freshConfig || leagueConfig);
+        setError('This vote was removed and can no longer accept ballots.');
+        return;
       }
 
       await sheetOpsAppend('Votes', payload);
@@ -784,13 +801,17 @@ export default function Votes() {
 
           <div
             className={`inline-flex items-center gap-2 px-4 py-2 rounded-full border text-sm font-semibold uppercase tracking-wide ${
-              isOffseason
+              !hasActiveMotion
+                ? 'bg-gray-500/10 border-gray-400 text-gray-300'
+                : isOffseason
                 ? 'bg-lime-500/10 border-lime-400 text-lime-300'
                 : 'bg-red-500/10 border-red-400 text-red-300'
             }`}
           >
             <span className="w-2 h-2 rounded-full bg-current inline-block" />
-            {!isOffseason
+            {!hasActiveMotion
+              ? 'No Active Vote'
+              : !isOffseason
               ? 'In-Season: Voting LOCKED (resumes offseason)'
               : !motionOpenAllowed
                 ? 'Offseason: Motion Not Allowed (opened too close to kickoff)'
@@ -834,7 +855,12 @@ export default function Votes() {
 
             {/* Motion-specific status banner */}
             <div className="mb-6">
-              {!motionOpenAllowed ? (
+              {!hasActiveMotion ? (
+                <div className="inline-flex items-center gap-2 px-4 py-2 rounded-full border text-sm font-semibold uppercase tracking-wide bg-gray-500/10 border-gray-400 text-gray-300">
+                  <span className="w-2 h-2 rounded-full bg-current inline-block" />
+                  No active vote
+                </div>
+              ) : !motionOpenAllowed ? (
                 <div className="inline-flex items-center gap-2 px-4 py-2 rounded-full border text-sm font-semibold uppercase tracking-wide bg-amber-500/10 border-amber-400 text-amber-300">
                   <span className="w-2 h-2 rounded-full bg-current inline-block" />
                   Not Allowed: Opened too close to kickoff (needs expedited)

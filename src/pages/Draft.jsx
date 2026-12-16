@@ -321,10 +321,10 @@ const PASSED_GUARD_KEY = (pid) => `fantasy:autoPassed:${pid}`;
 function wasAutoPassDone(pid) { try { return localStorage.getItem(PASSED_GUARD_KEY(pid)) === '1'; } catch { return false; } }
 function markAutoPassDone(pid) { try { localStorage.setItem(PASSED_GUARD_KEY(pid), '1'); } catch {} }
 
-// Every picker gets 12 active hours; the clock pauses nightly from 11 PM to 8 AM PT.
+// Defaults are overridden by commissioner-managed league settings when present.
 const BASE_PICK_MINUTES = 12 * 60;
 const EXCEPTION_MINUTES = Object.freeze({});
-const getPickWindowMinutes = (teamName, round) => EXCEPTION_MINUTES[normalize(teamName || '')] || BASE_PICK_MINUTES;
+const getPickWindowMinutes = (teamName, round, baseMinutes = BASE_PICK_MINUTES) => EXCEPTION_MINUTES[normalize(teamName || '')] || baseMinutes;
 
 // --- PIN (draft code) helpers -------------------------------------------------
 const getVotesRowsUrl = (tab = 'Votes') => `${VOTES_API}/rows?tab=${encodeURIComponent(tab)}`;
@@ -360,9 +360,12 @@ async function saltedHash(pin, salt) {
 
 export default function DraftPage() {
 
-  const DRAFT_YEAR = 2026;
   const DRAFT_START_ISO = '2026-08-15T09:30:00-07:00';
   const [leagueConfig, setLeagueConfig] = useState(null);
+  const configuredDraftStart = leagueConfig?.draftStart || DRAFT_START_ISO;
+  const configuredDraftTimeZone = leagueConfig?.draftTimeZone || 'America/Los_Angeles';
+  const DRAFT_YEAR = Number(new Intl.DateTimeFormat('en-US', { year: 'numeric', timeZone: configuredDraftTimeZone }).format(new Date(configuredDraftStart)));
+  const DRAFT_START_LABEL = new Intl.DateTimeFormat(undefined, { dateStyle: 'long', timeStyle: 'short', timeZone: configuredDraftTimeZone }).format(new Date(configuredDraftStart));
   useEffect(() => {
     fetch('/.netlify/functions/league-config').then((res) => res.ok ? res.json() : Promise.reject())
       .then((data) => setLeagueConfig(data.config)).catch(() => {});
@@ -604,7 +607,7 @@ const [phoneBook, setPhoneBook] = useState(STATIC_PHONE_BOOK);
           pick: pickLabel,
           status: isPass ? 'PASSED' : 'PICKED',
           submittedAt: isoNow(),
-          windowHours: getPickWindowMinutes(voterName, currentRound) / 60,
+          windowHours: windowMinutes / 60,
         });
       } catch (e) {
         console.warn('DraftLog write failed (non-blocking). Proceeding without log.');
@@ -751,8 +754,8 @@ async function refreshAll() {
 
 // --- Business-hours draft clock (Pacific Time) ---------------------------------
 const ACTIVE_TZ = 'America/Los_Angeles';
-const ACTIVE_START_HOUR = 8;  // 8:00 AM PT
-const ACTIVE_END_HOUR = 23;   // 11:00 PM PT
+const DEFAULT_ACTIVE_START_MINUTES = 8 * 60;
+const DEFAULT_ACTIVE_END_MINUTES = 23 * 60;
 
 // Parse a Date into Pacific local parts using Intl (works regardless of viewer's time zone)
 function getTZParts(d, tz = ACTIVE_TZ) {
@@ -792,14 +795,14 @@ function localPartsToDate(p, tz = ACTIVE_TZ) {
 }
 
 // Given a start time, add N active minutes counting only 8am–11pm PT windows.
-function computeActiveDeadline(startDate, minutesNeeded = 60, tz = ACTIVE_TZ) {
+function computeActiveDeadline(startDate, minutesNeeded = 60, tz = ACTIVE_TZ, activeStartMinutes = DEFAULT_ACTIVE_START_MINUTES, activeEndMinutes = DEFAULT_ACTIVE_END_MINUTES) {
   let cursor = new Date(startDate instanceof Date ? startDate.getTime() : new Date(startDate).getTime());
   let leftMs = Math.max(0, minutesNeeded * 60000);
   let guard = 0;
   while (leftMs > 0 && guard++ < 1000) {
     const p = getTZParts(cursor, tz);
-    const windowStart = localPartsToDate({ y: p.y, m: p.m, d: p.d, H: ACTIVE_START_HOUR, M: 0, S: 0 }, tz);
-    const windowEnd   = localPartsToDate({ y: p.y, m: p.m, d: p.d, H: ACTIVE_END_HOUR,   M: 0, S: 0 }, tz);
+    const windowStart = localPartsToDate({ y: p.y, m: p.m, d: p.d, H: Math.floor(activeStartMinutes / 60), M: activeStartMinutes % 60, S: 0 }, tz);
+    const windowEnd   = localPartsToDate({ y: p.y, m: p.m, d: p.d, H: Math.floor(activeEndMinutes / 60), M: activeEndMinutes % 60, S: 0 }, tz);
 
     // If before the window, jump to 8 AM. If after, jump to next day at 8 AM.
     if (cursor < windowStart) {
@@ -807,7 +810,7 @@ function computeActiveDeadline(startDate, minutesNeeded = 60, tz = ACTIVE_TZ) {
       continue;
     }
     if (cursor >= windowEnd) {
-      const nextDayStart = localPartsToDate({ y: p.y, m: p.m, d: p.d + 1, H: ACTIVE_START_HOUR, M: 0, S: 0 }, tz);
+      const nextDayStart = localPartsToDate({ y: p.y, m: p.m, d: p.d + 1, H: Math.floor(activeStartMinutes / 60), M: activeStartMinutes % 60, S: 0 }, tz);
       cursor = nextDayStart;
       continue;
     }
@@ -817,7 +820,7 @@ function computeActiveDeadline(startDate, minutesNeeded = 60, tz = ACTIVE_TZ) {
       return new Date(cursor.getTime() + leftMs);
     }
     leftMs -= availableMs;
-    const nextDayStart = localPartsToDate({ y: p.y, m: p.m, d: p.d + 1, H: ACTIVE_START_HOUR, M: 0, S: 0 }, tz);
+    const nextDayStart = localPartsToDate({ y: p.y, m: p.m, d: p.d + 1, H: Math.floor(activeStartMinutes / 60), M: activeStartMinutes % 60, S: 0 }, tz);
     cursor = nextDayStart;
   }
   return cursor; // fallback
@@ -825,21 +828,21 @@ function computeActiveDeadline(startDate, minutesNeeded = 60, tz = ACTIVE_TZ) {
 
 // Count only active-time milliseconds between two instants. During the nightly
 // pause this value remains unchanged, so the UI countdown visibly freezes.
-function computeActiveDuration(startDate, endDate, tz = ACTIVE_TZ) {
+function computeActiveDuration(startDate, endDate, tz = ACTIVE_TZ, activeStartMinutes = DEFAULT_ACTIVE_START_MINUTES, activeEndMinutes = DEFAULT_ACTIVE_END_MINUTES) {
   let cursor = new Date(startDate);
   const end = new Date(endDate);
   let totalMs = 0;
   let guard = 0;
   while (cursor < end && guard++ < 1000) {
     const p = getTZParts(cursor, tz);
-    const windowStart = localPartsToDate({ y: p.y, m: p.m, d: p.d, H: ACTIVE_START_HOUR, M: 0, S: 0 }, tz);
-    const windowEnd = localPartsToDate({ y: p.y, m: p.m, d: p.d, H: ACTIVE_END_HOUR, M: 0, S: 0 }, tz);
+    const windowStart = localPartsToDate({ y: p.y, m: p.m, d: p.d, H: Math.floor(activeStartMinutes / 60), M: activeStartMinutes % 60, S: 0 }, tz);
+    const windowEnd = localPartsToDate({ y: p.y, m: p.m, d: p.d, H: Math.floor(activeEndMinutes / 60), M: activeEndMinutes % 60, S: 0 }, tz);
     if (cursor < windowStart) {
       cursor = new Date(Math.min(windowStart.getTime(), end.getTime()));
       continue;
     }
     if (cursor >= windowEnd) {
-      cursor = localPartsToDate({ y: p.y, m: p.m, d: p.d + 1, H: ACTIVE_START_HOUR, M: 0, S: 0 }, tz);
+      cursor = localPartsToDate({ y: p.y, m: p.m, d: p.d + 1, H: Math.floor(activeStartMinutes / 60), M: activeStartMinutes % 60, S: 0 }, tz);
       continue;
     }
     const segmentEnd = new Date(Math.min(windowEnd.getTime(), end.getTime()));
@@ -924,9 +927,13 @@ function computeActiveDuration(startDate, endDate, tz = ACTIVE_TZ) {
     // Map normalized name -> actual sheet name
     const byNorm = new Map(playersPicks.map(p => [normalize(p.name), p.name]));
     // Return the provided order, translated to the exact sheet names if present
-    const configuredOrder = leagueConfig?.members?.length ? leagueConfig.members : RAW_DRAFT_ORDER;
+    const configuredOrder = leagueConfig?.draftOrder?.length
+      ? leagueConfig.draftOrder
+      : leagueConfig?.members?.length
+        ? leagueConfig.members
+        : RAW_DRAFT_ORDER;
     return configuredOrder.map((n) => byNorm.get(normalize(n)) || n);
-  }, [playersPicks, leagueConfig?.members]);
+  }, [playersPicks, leagueConfig?.draftOrder, leagueConfig?.members]);
   const totalTeams = teamOrder.length;
   const rounds = 3;
   const orderedPlayersPicks = React.useMemo(() => teamOrder.map((name) => (
@@ -983,7 +990,8 @@ const lastSubmittedAt = React.useMemo(() => {
     const t = r?.submittedAt || r?.submitted_at || r?.timestamp;
     if (t) {
       const d = new Date(t);
-      if (!isNaN(+d) && d.getFullYear() === DRAFT_YEAR && (!authoritative || d > authoritative)) {
+      const submittedYear = !isNaN(+d) ? Number(new Intl.DateTimeFormat('en-US', { year: 'numeric', timeZone: configuredDraftTimeZone }).format(d)) : NaN;
+      if (!isNaN(+d) && submittedYear === DRAFT_YEAR && (!authoritative || d > authoritative)) {
         authoritative = d;
       }
     }
@@ -991,7 +999,7 @@ const lastSubmittedAt = React.useMemo(() => {
   if (authoritative) return authoritative;
   const local = localSubmitAt ? new Date(localSubmitAt) : null;
   return local && !isNaN(+local) ? local : null;
-}, [draftLogRows, localSubmitAt, overallPick]);
+}, [draftLogRows, localSubmitAt, overallPick, configuredDraftTimeZone, DRAFT_YEAR]);
 
 // --- Local per-pick start fallback (used ONLY if DraftLog is unavailable) ---
 const PICK_START_KEY = (pid) => `fantasy:pickStart:${pid}`;
@@ -1058,13 +1066,17 @@ useEffect(() => {
 
 const clockStart = clockStartRef.current || draftStart;
 
-const windowMinutes = getPickWindowMinutes(onTheClock, currentRound);
+const configuredPickMinutes = Math.max(15, Number(leagueConfig?.pickWindowHours || 12) * 60);
+const activeStartMinutes = Number.isInteger(Number(leagueConfig?.draftActiveStartMinutes)) ? Number(leagueConfig.draftActiveStartMinutes) : DEFAULT_ACTIVE_START_MINUTES;
+const activeEndMinutes = Number.isInteger(Number(leagueConfig?.draftActiveEndMinutes)) ? Number(leagueConfig.draftActiveEndMinutes) : DEFAULT_ACTIVE_END_MINUTES;
+const activeTimeZone = leagueConfig?.draftTimeZone || ACTIVE_TZ;
+const windowMinutes = getPickWindowMinutes(onTheClock, currentRound, configuredPickMinutes);
 const clockDeadline = React.useMemo(
-  () => computeActiveDeadline(clockStart, windowMinutes),
-  [clockStart, windowMinutes]
+  () => computeActiveDeadline(clockStart, windowMinutes, activeTimeZone, activeStartMinutes, activeEndMinutes),
+  [clockStart, windowMinutes, activeTimeZone, activeStartMinutes, activeEndMinutes]
 );
 const rawPickMsLeft = effectiveNow < clockDeadline
-  ? computeActiveDuration(effectiveNow, clockDeadline)
+  ? computeActiveDuration(effectiveNow, clockDeadline, activeTimeZone, activeStartMinutes, activeEndMinutes)
   : clockDeadline.getTime() - effectiveNow.getTime();
 const pickMsLeft = Math.max(0, rawPickMsLeft);
 // Free agency opens 24 hours after the final draft pick/pass is recorded.
@@ -1255,7 +1267,7 @@ const freeAgencyMsLeft = freeAgencyStart ? Math.max(0, freeAgencyStart.getTime()
       return;
     }
     if (showPreviewExperience) {
-      setSubmitError(`Preview mode is enabled. Live pick submissions open on August 15, ${DRAFT_YEAR} at 9:30 AM PT.`);
+      setSubmitError(`Preview mode is enabled. Live pick submissions open on ${DRAFT_START_LABEL}.`);
       return;
     }
     // Must be on the clock
@@ -1323,7 +1335,7 @@ const freeAgencyMsLeft = freeAgencyStart ? Math.max(0, freeAgencyStart.getTime()
 
               {isOffseason && (
                 <div className="max-w-3xl mx-auto space-y-4">
-                  <div className="text-2xl md:text-3xl font-black text-lime-300">{DRAFT_YEAR} Draft Day is August 15, {DRAFT_YEAR} at 9:30 AM PT</div>
+                  <div className="text-2xl md:text-3xl font-black text-lime-300">{DRAFT_YEAR} Draft Day is {DRAFT_START_LABEL}</div>
                   <div className="text-sm md:text-base text-gray-300">
                     The {DRAFT_YEAR - 1} draft is over. Live draft controls, pick submissions, DraftLog warnings, and on-the-clock updates stay disabled until the new draft begins.
                   </div>
@@ -1333,7 +1345,7 @@ const freeAgencyMsLeft = freeAgencyStart ? Math.max(0, freeAgencyStart.getTime()
                       onClick={() => setPreviewMode((v) => !v)}
                       className="inline-flex items-center gap-2 text-sm px-4 py-2 rounded-lg border border-lime-400 text-lime-300 hover:bg-lime-400 hover:text-black transition"
                     >
-                      {previewMode ? 'Hide Preview Mode' : 'Preview 2026 Draft Experience'}
+                      {previewMode ? 'Hide Preview Mode' : `Preview ${DRAFT_YEAR} Draft Experience`}
                     </button>
                   </div>
                 </div>
@@ -1352,7 +1364,7 @@ const freeAgencyMsLeft = freeAgencyStart ? Math.max(0, freeAgencyStart.getTime()
               <div className="text-2xl md:text-3xl font-extrabold uppercase tracking-wide">Draft Complete</div>
               <div className="text-sm text-emerald-200/90">
                 {lastSubmittedAt
-                  ? `Completed on ${new Date(lastSubmittedAt).toLocaleString('en-US', { timeZone: ACTIVE_TZ, month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' })} PT`
+                  ? `Completed on ${new Date(lastSubmittedAt).toLocaleString('en-US', { timeZone: configuredDraftTimeZone, timeZoneName: 'short', month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' })}`
                   : 'All rounds are filled.'}
               </div>
               {freeAgencyStart && (
@@ -1416,7 +1428,7 @@ const freeAgencyMsLeft = freeAgencyStart ? Math.max(0, freeAgencyStart.getTime()
             <div className="mb-4 text-center">
               <div className="mx-auto w-full sm:w-auto inline-flex flex-wrap items-center justify-center gap-2 px-4 py-2 rounded-xl sm:rounded-full border text-xs sm:text-sm font-semibold uppercase tracking-normal sm:tracking-wide bg-indigo-500/10 border-indigo-400 text-indigo-300 max-w-full whitespace-normal break-words">
                 <span className="w-2 h-2 rounded-full bg-current inline-block" />
-                Preview Mode · Live draft disabled until August 15, {DRAFT_YEAR} at 9:30 AM PT
+                Preview Mode · Live draft disabled until {DRAFT_START_LABEL}
               </div>
             </div>
           )}

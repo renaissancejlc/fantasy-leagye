@@ -1,5 +1,5 @@
-import { json, normalize, pinMatches, readBody, sheetOpsRows } from './_shared/notifications.mjs';
-import { readLeagueConfig, writeLeagueConfig } from './_shared/league-config.mjs';
+import { appendSheetOpsRow, json, normalize, pinMatches, postDiscord, readBody, sheetOpsRows } from './_shared/notifications.mjs';
+import { DEFAULT_CONFIG, readLeagueConfig, writeLeagueConfig } from './_shared/league-config.mjs';
 
 const patchRows = async (connectionId, apiKey, tab, match, updates) => {
   const response = await fetch(`https://api.sheetops.app/v1/connections/${connectionId}/rows`, {
@@ -8,6 +8,14 @@ const patchRows = async (connectionId, apiKey, tab, match, updates) => {
   });
   if (!response.ok) throw new Error(`SheetOps PATCH returned ${response.status}`);
   return response.json();
+};
+
+const deleteRows = async (connectionId, apiKey, tab, where) => {
+  const response = await fetch(`https://api.sheetops.app/v1/connections/${connectionId}/rows`, {
+    method: 'DELETE', headers: { Authorization: `Bearer ${apiKey}`, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ tab, where }),
+  });
+  if (!response.ok && response.status !== 404) throw new Error(`SheetOps DELETE returned ${response.status}`);
 };
 
 const authenticateAdmin = async (pin, votesKey, authMode, commissionerName) => {
@@ -19,6 +27,14 @@ const authenticateAdmin = async (pin, votesKey, authMode, commissionerName) => {
 };
 
 const slug = (value) => normalize(value).replace(/\s+/g, '-').slice(0, 60);
+
+const upcomingLeagueSeason = (now = new Date()) => {
+  const parts = Object.fromEntries(new Intl.DateTimeFormat('en-US', {
+    timeZone: 'America/Los_Angeles', year: 'numeric', month: 'numeric',
+  }).formatToParts(now).map((part) => [part.type, part.value]));
+  const year = Number(parts.year);
+  return Number(parts.month) >= 9 ? year + 1 : year;
+};
 
 export const zonedLocalToUtc = (localValue, timeZone) => {
   if (!/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}$/.test(localValue)) throw new Error('Invalid local date and time');
@@ -54,11 +70,25 @@ export default async (request) => {
     if (!votesKey || !draftKey) return json({ ok: false, error: 'Admin service is not configured' }, 503);
     const body = await readBody(request);
     const authMode = body.authMode === 'developer' ? 'developer' : 'commissioner';
-    let config = await readLeagueConfig(votesKey);
+    let config;
+    let configUnavailable = false;
+    try {
+      config = await readLeagueConfig(votesKey);
+    } catch (error) {
+      configUnavailable = true;
+      config = structuredClone(DEFAULT_CONFIG);
+      console.error('[commissionerAdmin] league config unavailable', error);
+    }
+    if (configUnavailable && authMode !== 'developer') {
+      return json({ ok: false, error: 'League settings are temporarily unavailable. Please try again shortly.' }, 503);
+    }
     const adminName = await authenticateAdmin(body.pin, votesKey, authMode, config.commissionerName);
     if (!adminName) return json({ ok: false, error: `${authMode === 'developer' ? 'Reny' : config.commissionerName || 'Commissioner'}’s PIN is incorrect` }, 401);
     const action = String(body.action || 'status');
-    if (action === 'status') return json({ ok: true, config, adminName });
+    if (action === 'status') return json({ ok: true, config, adminName, configUnavailable });
+    if (configUnavailable) {
+      return json({ ok: false, error: 'Developer access is available in read-only mode until league settings reconnect.' }, 503);
+    }
 
     if (action === 'assignCommissioner') {
       if (authMode !== 'developer') return json({ ok: false, error: 'Only Reny’s developer access can change the commissioner' }, 403);
@@ -74,6 +104,7 @@ export default async (request) => {
     }
 
     if (action === 'saveVote') {
+      if (body.confirmedImmutable !== true) return json({ ok: false, error: 'Confirm that the vote is final and cannot be edited' }, 400);
       const title = String(body.title || '').trim();
       const question = String(body.question || '').trim();
       const proposedBy = String(body.proposedBy || 'Reny').trim();
@@ -95,6 +126,43 @@ export default async (request) => {
       return json({ ok: true, config, adminName, message: 'Vote published' });
     }
 
+    if (action === 'deleteActiveVote') {
+      if (body.confirmedDelete !== true) return json({ ok: false, error: 'Confirm the permanent vote deletion' }, 400);
+      const motion = config.currentMotion;
+      if (!motion?.id) return json({ ok: false, error: 'There is no active vote to delete' }, 409);
+      if (body.motionId && String(body.motionId) !== String(motion.id)) {
+        return json({ ok: false, error: 'The active vote changed. Reload and review it before deleting.' }, 409);
+      }
+
+      const deletedAt = new Date().toISOString();
+      const deletion = { id: String(motion.id), seasonBucket: String(motion.seasonBucket || ''), title: String(motion.title || motion.id), deletedAt, deletedBy: adminName };
+      config.deletedMotions = [...(Array.isArray(config.deletedMotions) ? config.deletedMotions : []).filter((item) => !(String(item.id) === deletion.id && String(item.seasonBucket) === deletion.seasonBucket)), deletion];
+      config.currentMotion = null;
+      config = await writeLeagueConfig(votesKey, config, adminName);
+
+      const warnings = [];
+      try {
+        await deleteRows(18, votesKey, 'Votes', { motionId: deletion.id, seasonBucket: deletion.seasonBucket });
+      } catch (error) {
+        console.error('[commissionerAdmin] ballot cleanup failed', error);
+        warnings.push('Stored ballots could not be physically removed, but they are invalidated and hidden.');
+      }
+      try {
+        await appendSheetOpsRow(18, 'Results', { type: 'vote-deleted', motionId: deletion.id, seasonBucket: deletion.seasonBucket, motionTitle: deletion.title, deletedAt, deletedBy: adminName }, votesKey);
+      } catch (error) {
+        console.error('[commissionerAdmin] deletion audit failed', error);
+        warnings.push('The deletion audit entry could not be recorded.');
+      }
+      try {
+        if (!process.env.VOTES_DISCORD_WEBHOOK_URL) throw new Error('Votes Discord webhook is not configured');
+        await postDiscord(process.env.VOTES_DISCORD_WEBHOOK_URL, `🗑️ **League Vote Removed**\n**${deletion.title}** was withdrawn by ${adminName} because it was published incorrectly. It is no longer active, and its ballots and result notifications have been canceled.`);
+      } catch (error) {
+        console.error('[commissionerAdmin] deletion notification failed', error);
+        warnings.push('The vote was deleted, but the Discord notice could not be sent.');
+      }
+      return json({ ok: true, config, adminName, message: warnings.length ? `Vote deleted. ${warnings.join(' ')}` : 'Vote deleted and the league was notified on Discord.' });
+    }
+
     if (action === 'saveDraft') {
       const draftLocalDateTime = String(body.draftLocalDateTime || '');
       const draftTimeZone = String(body.draftTimeZone || 'America/Los_Angeles');
@@ -105,6 +173,57 @@ export default async (request) => {
       config.draftTimeZone = draftTimeZone;
       config = await writeLeagueConfig(votesKey, config, adminName);
       return json({ ok: true, config, adminName, message: 'Draft start updated' });
+    }
+
+    if (action === 'saveDraftOrder') {
+      const draftStart = new Date(config.draftStart);
+      if (!Number.isFinite(draftStart.getTime())) return json({ ok: false, error: 'Set a valid upcoming draft date before changing its order' }, 409);
+      if (Date.now() >= draftStart.getTime()) return json({ ok: false, error: 'Draft order is locked once the scheduled draft begins' }, 409);
+      const requestedOrder = Array.isArray(body.draftOrder) ? body.draftOrder.map((name) => String(name || '').trim()) : [];
+      const memberByName = new Map(config.members.map((name) => [normalize(name), name]));
+      const normalizedOrder = requestedOrder.map(normalize);
+      const normalizedMembers = config.members.map(normalize);
+      if (requestedOrder.length !== config.members.length || new Set(normalizedOrder).size !== normalizedMembers.length ||
+          normalizedMembers.some((name) => !normalizedOrder.includes(name))) {
+        return json({ ok: false, error: 'Draft order must contain every current member exactly once' }, 400);
+      }
+      const canonicalOrder = normalizedOrder.map((name) => memberByName.get(name));
+      const draftRows = await sheetOpsRows(17, 'Draft', draftKey);
+      const teamField = Object.keys(draftRows[0] || {}).find((key) => ['player', 'draftl'].includes(normalize(key))) ||
+        Object.keys(draftRows[0] || {}).find((key) => !/^round\s+\d+$/i.test(key));
+      const sheetTeams = draftRows.map((row) => normalize(row?.[teamField])).filter(Boolean);
+      if (!teamField || canonicalOrder.some((name) => !sheetTeams.includes(normalize(name)))) {
+        return json({ ok: false, error: 'Draft sheet members do not match the league roster' }, 409);
+      }
+      const draftTimeZone = config.draftTimeZone || 'America/Los_Angeles';
+      const draftOrderSeason = new Intl.DateTimeFormat('en-US', { timeZone: draftTimeZone, year: 'numeric' }).format(draftStart);
+      config.draftOrder = canonicalOrder;
+      config.draftOrderSeason = draftOrderSeason;
+      config = await writeLeagueConfig(votesKey, config, adminName);
+      return json({ ok: true, config, adminName, message: `${draftOrderSeason} draft order saved` });
+    }
+
+    if (action === 'saveDraftClock') {
+      const draftStart = new Date(config.draftStart);
+      if (!Number.isFinite(draftStart.getTime()) || Date.now() >= draftStart.getTime()) {
+        return json({ ok: false, error: 'Draft clock settings are locked once the scheduled draft begins' }, 409);
+      }
+      const pickWindowHours = Number(body.pickWindowHours);
+      const draftActiveStartMinutes = Number(body.draftActiveStartMinutes);
+      const draftActiveEndMinutes = Number(body.draftActiveEndMinutes);
+      if (!Number.isFinite(pickWindowHours) || pickWindowHours < 0.25 || pickWindowHours > 72) {
+        return json({ ok: false, error: 'Pick time must be between 15 minutes and 72 hours' }, 400);
+      }
+      if (!Number.isInteger(draftActiveStartMinutes) || !Number.isInteger(draftActiveEndMinutes) ||
+          draftActiveStartMinutes < 0 || draftActiveEndMinutes > 24 * 60 ||
+          draftActiveEndMinutes - draftActiveStartMinutes < 60) {
+        return json({ ok: false, error: 'Active hours must form a daily window of at least one hour' }, 400);
+      }
+      config.pickWindowHours = pickWindowHours;
+      config.draftActiveStartMinutes = draftActiveStartMinutes;
+      config.draftActiveEndMinutes = draftActiveEndMinutes;
+      config = await writeLeagueConfig(votesKey, config, adminName);
+      return json({ ok: true, config, adminName, message: 'Draft clock settings saved' });
     }
 
     if (action === 'saveDues') {
@@ -122,6 +241,47 @@ export default async (request) => {
       return json({ ok: true, config, adminName, message: `Dues saved for ${duesSeason}` });
     }
 
+    if (action === 'saveVenmo') {
+      const venmoHandle = String(body.venmoHandle || '').trim().replace(/^https?:\/\/(?:www\.)?venmo\.com\//i, '').replace(/^@/, '').replace(/\/$/, '');
+      if (!/^[a-zA-Z0-9._-]{2,64}$/.test(venmoHandle)) return json({ ok: false, error: 'Enter a valid Venmo username, such as @kevin-carr' }, 400);
+      config.venmoHandle = venmoHandle;
+      config = await writeLeagueConfig(votesKey, config, adminName);
+      return json({ ok: true, config, adminName, message: 'Venmo account saved' });
+    }
+
+    if (action === 'saveDuesPayments') {
+      const duesSeason = String(body.duesSeason || '').trim();
+      const requestedPaid = Array.isArray(body.paidMembers) ? body.paidMembers.map(String) : [];
+      if (!/^\d{4}$/.test(duesSeason)) return json({ ok: false, error: 'Enter a four-digit dues season' }, 400);
+      const memberByName = new Map(config.members.map((name) => [normalize(name), name]));
+      if (requestedPaid.some((name) => !memberByName.has(normalize(name)))) return json({ ok: false, error: 'Dues list contains an unknown league member' }, 400);
+      config.duesSeason = duesSeason;
+      config.paidMembers = [...new Set(requestedPaid.map((name) => memberByName.get(normalize(name))))];
+      config = await writeLeagueConfig(votesKey, config, adminName);
+      return json({ ok: true, config, adminName, message: `${duesSeason} payment checklist saved` });
+    }
+
+    if (action === 'savePrizeDistribution') {
+      const season = Number(body.season);
+      const editableSeason = upcomingLeagueSeason();
+      const firstPlace = Number(body.firstPlace);
+      const secondPlace = Number(body.secondPlace);
+      const thirdPlace = Number(body.thirdPlace);
+      const percentages = [firstPlace, secondPlace, thirdPlace];
+      if (season !== editableSeason) {
+        return json({ ok: false, error: `Only the upcoming ${editableSeason} prize distribution can be changed` }, 409);
+      }
+      if (percentages.some((value) => !Number.isFinite(value) || value < 0 || value > 100)) {
+        return json({ ok: false, error: 'Each prize percentage must be between 0 and 100' }, 400);
+      }
+      if (Math.abs((firstPlace + secondPlace + thirdPlace) - 100) > 0.001) {
+        return json({ ok: false, error: 'First, second, and third place must add up to exactly 100%' }, 400);
+      }
+      config.prizeDistribution = { season: String(season), firstPlace, secondPlace, thirdPlace };
+      config = await writeLeagueConfig(votesKey, config, adminName);
+      return json({ ok: true, config, adminName, message: `${season} prize distribution saved` });
+    }
+
     if (action === 'renameMember') {
       const oldName = String(body.oldName || '').trim();
       const newName = String(body.newName || '').trim();
@@ -134,6 +294,7 @@ export default async (request) => {
       const pinRecord = pinRows.find((row) => normalize(row.voter) === normalize(oldName));
       if (pinRecord) await patchRows(18, votesKey, 'Pins', { voter: pinRecord.voter }, { voter: newName, updatedAt: new Date().toISOString() });
       config.members = config.members.map((name) => normalize(name) === normalize(oldName) ? newName : name);
+      config.draftOrder = (config.draftOrder || config.members).map((name) => normalize(name) === normalize(oldName) ? newName : name);
       config.paidMembers = (config.paidMembers || []).map((name) => normalize(name) === normalize(oldName) ? newName : name);
       if (normalize(config.commissionerName) === normalize(oldName)) config.commissionerName = newName;
       config = await writeLeagueConfig(votesKey, config, adminName);

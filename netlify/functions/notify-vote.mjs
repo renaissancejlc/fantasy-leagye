@@ -31,6 +31,11 @@ export default async (request) => {
       sheetOpsRows(18, 'Results', votesKey),
       readLeagueConfig(votesKey),
     ]);
+    const deleted = (leagueConfig.deletedMotions || []).some((item) => String(item.id) === motionId && String(item.seasonBucket) === seasonBucket) ||
+      results.some((row) => normalize(row.type) === 'vote-deleted' && String(row.motionId) === motionId && String(row.seasonBucket) === seasonBucket);
+    if (deleted || String(leagueConfig.currentMotion?.id || '') !== motionId) {
+      return json({ ok: false, error: 'Vote was removed or is no longer active' }, 410);
+    }
     const matching = votes.filter((vote) => String(vote.motionId) === motionId && String(vote.seasonBucket) === seasonBucket);
     const yes = matching.filter((vote) => normalize(vote.choice) === 'yes').length;
     const no = matching.filter((vote) => normalize(vote.choice) === 'no').length;
