@@ -94,6 +94,21 @@ export default async (request) => {
       return json({ ok: true, config, adminName, message: 'Draft start updated' });
     }
 
+    if (action === 'saveDues') {
+      const duesSeason = String(body.duesSeason || '').trim();
+      const venmoHandle = String(body.venmoHandle || '').trim().replace(/^https?:\/\/(?:www\.)?venmo\.com\//i, '').replace(/^@/, '').replace(/\/$/, '');
+      const requestedPaid = Array.isArray(body.paidMembers) ? body.paidMembers.map(String) : [];
+      if (!/^\d{4}$/.test(duesSeason)) return json({ ok: false, error: 'Enter a four-digit dues season' }, 400);
+      if (!/^[a-zA-Z0-9._-]{2,64}$/.test(venmoHandle)) return json({ ok: false, error: 'Enter a valid Venmo username, such as @kevin-carr' }, 400);
+      const memberByName = new Map(config.members.map((name) => [normalize(name), name]));
+      if (requestedPaid.some((name) => !memberByName.has(normalize(name)))) return json({ ok: false, error: 'Dues list contains an unknown league member' }, 400);
+      config.duesSeason = duesSeason;
+      config.venmoHandle = venmoHandle;
+      config.paidMembers = [...new Set(requestedPaid.map((name) => memberByName.get(normalize(name))))];
+      config = await writeLeagueConfig(votesKey, config, adminName);
+      return json({ ok: true, config, adminName, message: `Dues saved for ${duesSeason}` });
+    }
+
     if (action === 'renameMember') {
       const oldName = String(body.oldName || '').trim();
       const newName = String(body.newName || '').trim();
@@ -106,6 +121,7 @@ export default async (request) => {
       const pinRecord = pinRows.find((row) => normalize(row.voter) === normalize(oldName));
       if (pinRecord) await patchRows(18, votesKey, 'Pins', { voter: pinRecord.voter }, { voter: newName, updatedAt: new Date().toISOString() });
       config.members = config.members.map((name) => normalize(name) === normalize(oldName) ? newName : name);
+      config.paidMembers = (config.paidMembers || []).map((name) => normalize(name) === normalize(oldName) ? newName : name);
       config = await writeLeagueConfig(votesKey, config, adminName);
       return json({ ok: true, config, adminName, message: `${oldName} renamed to ${newName}` });
     }

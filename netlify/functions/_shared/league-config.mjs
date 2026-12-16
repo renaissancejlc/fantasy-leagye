@@ -5,6 +5,9 @@ export const DEFAULT_CONFIG = {
   draftStart: '2026-08-15T09:30:00-07:00',
   draftTimeZone: 'America/Los_Angeles',
   members: DEFAULT_MEMBERS,
+  duesSeason: '2026',
+  venmoHandle: 'reny-carr',
+  paidMembers: DEFAULT_MEMBERS.filter((name) => name !== 'River'),
   currentMotion: {
     id: '2027-league-format', title: '2027 League Format',
     question: 'Should the 2027 season use a keeper-league format or a non-keeper format? If keeper league wins, we will hold a separate follow-up vote to determine how many players each team may keep.',

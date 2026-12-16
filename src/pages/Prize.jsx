@@ -1,9 +1,9 @@
-import React from 'react';
+import React, { useEffect, useState } from 'react';
 import NavBar from '../components/NavBar';
 import Footer from '../components/Footer';
 import { Trophy, ScrollText, DollarSign, AlertTriangle } from 'lucide-react';
 
-const members = [
+const fallbackMembers = [
   'Julio',
   'Dad',
   'Dustin',
@@ -19,6 +19,14 @@ const members = [
 ];
 
 export default function Prize() {
+  const [duesConfig, setDuesConfig] = useState({ members: fallbackMembers, paidMembers: fallbackMembers.filter((name) => name !== 'River'), duesSeason: '2026', venmoHandle: 'reny-carr' });
+  useEffect(() => {
+    fetch('/.netlify/functions/league-config').then((res) => res.ok ? res.json() : Promise.reject())
+      .then(({ config }) => setDuesConfig({ members: config.members || fallbackMembers, paidMembers: config.paidMembers || [], duesSeason: config.duesSeason || '2026', venmoHandle: config.venmoHandle || 'reny-carr' }))
+      .catch(() => {});
+  }, []);
+  const members = duesConfig.members;
+  const paidSet = new Set(duesConfig.paidMembers);
   return (
     <div className="bg-black text-white min-h-screen font-sans">
       <NavBar />
@@ -111,30 +119,30 @@ export default function Prize() {
 
         <h2 className="text-2xl font-bold uppercase text-white mb-4 mt-16 flex items-center gap-2"><DollarSign size={22} /> League Dues</h2>
         <p className="text-gray-300 mb-2">
-          Dues are $20 per manager for the 2026 season. Your contribution goes toward the cash prizes, championship awards, engraving, trophy maintenance, and bragging rights.
+          Dues are $20 per manager for the {duesConfig.duesSeason} season. Your contribution goes toward the cash prizes, championship awards, engraving, trophy maintenance, and bragging rights.
         </p>
         <p className="mt-3 font-semibold text-white">
-          Payment deadline: <span className="text-lime-300">September 9, 2026 at 5:20 PM PT</span> — the first kickoff of the NFL regular season.
+          Payment deadline: <span className="text-lime-300">the first kickoff of the {duesConfig.duesSeason} NFL regular season</span>.
         </p>
         <p className="text-lime-300 mt-4">
           Send your payment directly via Venmo:&nbsp;
           <a 
-            href="https://venmo.com/reny-carr" 
+            href={`https://venmo.com/${duesConfig.venmoHandle}`}
             target="_blank" 
             rel="noopener noreferrer" 
             className="underline text-lime-400 hover:text-lime-300"
           >
-            @reny-carr
+            @{duesConfig.venmoHandle}
           </a>
         </p>
         <p className="text-red-400 mt-2 font-semibold flex items-center gap-2">
-          <AlertTriangle size={18} /> Any manager who has not paid by the first kickoff of the regular season forfeits all 2026 league winnings. Any forfeited prize money will roll over into the following season's prize pool.
+          <AlertTriangle size={18} /> Any manager who has not paid by the first kickoff of the regular season forfeits all {duesConfig.duesSeason} league winnings. Any forfeited prize money will roll over into the following season's prize pool.
         </p>
 
         <div className="bg-gray-900 rounded-lg shadow-lg mt-8 overflow-hidden">
           <div className="bg-lime-600 px-6 py-4 flex justify-between items-center">
             <span className="text-black font-bold uppercase tracking-wide">Dues</span>
-            <span className="text-black font-semibold text-sm">Fantasy League 2026</span>
+            <span className="text-black font-semibold text-sm">Fantasy League {duesConfig.duesSeason}</span>
           </div>
           <div className="px-6 py-4">
             <table className="w-full text-left text-sm">
@@ -148,11 +156,11 @@ export default function Prize() {
               </thead>
               <tbody>
                 {members.map((name, idx) => {
-                  const isPaid = ['Utsav', 'Christian'].includes(name);
+                  const isPaid = paidSet.has(name);
                   return (
                     <tr key={idx} className="border-b border-gray-700 last:border-none">
                       <td className="py-2 text-gray-200">{name}</td>
-                      <td className="py-2 text-gray-400">2026 League Entry Fee</td>
+                      <td className="py-2 text-gray-400">{duesConfig.duesSeason} League Entry Fee</td>
                       <td className="py-2 text-gray-200">$20.00</td>
                       <td className={`py-2 font-semibold ${isPaid ? "text-green-400" : "text-red-400"}`}>
                         {isPaid ? "Paid" : "Payment Due"}
