@@ -18,6 +18,48 @@ const deleteRows = async (connectionId, apiKey, tab, where) => {
   if (!response.ok && response.status !== 404) throw new Error(`SheetOps DELETE returned ${response.status}`);
 };
 
+const draftTeamField = (rows) => Object.keys(rows[0] || {}).find((key) => ['player', 'draftl'].includes(normalize(key))) ||
+  Object.keys(rows[0] || {}).find((key) => !/^round\s+\d+$/i.test(key));
+
+const draftContext = (rows, config) => {
+  const rounds = Math.max(1, Math.min(20, Number(config.draftRounds || 3)));
+  const order = config.draftOrder?.length ? config.draftOrder : config.members || [];
+  const teamField = draftTeamField(rows);
+  const rowByTeam = new Map(rows.map((row) => [normalize(row?.[teamField]), row]));
+  const cells = [];
+  for (let round = 1; round <= rounds; round += 1) {
+    order.forEach((team, teamIndex) => cells.push({
+      pickNumber: ((round - 1) * order.length) + teamIndex + 1,
+      round, team, row: rowByTeam.get(normalize(team)), column: `Round ${round}`,
+      value: String(rowByTeam.get(normalize(team))?.[`Round ${round}`] || '').trim(),
+    }));
+  }
+  const firstEmptyIndex = cells.findIndex((cell) => !cell.value);
+  const nextPick = firstEmptyIndex < 0 ? cells.length + 1 : firstEmptyIndex + 1;
+  const hasGap = firstEmptyIndex >= 0 && cells.slice(firstEmptyIndex + 1).some((cell) => cell.value);
+  return { rounds, order, teamField, cells, nextPick, hasGap };
+};
+
+const clearDraftArtifacts = async ({ draftKey, votesKey, pickNumbers, logs = [], results = [] }) => {
+  for (const pickNumber of pickNumbers) {
+    try {
+      if (logs.some((row) => Number(row.pickNumber) === pickNumber)) {
+        await deleteRows(17, draftKey, 'DraftLog', { pickNumber });
+      }
+      const matches = results.filter((row) => Number(row.pickNumber) === pickNumber ||
+        String(row.notifiedKey || '').startsWith(`draft-auto-pass-${pickNumber}`) ||
+        (String(row.notifiedKey || '').startsWith('draft-') && String(row.notifiedKey).includes(`-${pickNumber}-`)) ||
+        String(row.operationKey || '').startsWith(`draft-auto-pass-intent-${pickNumber}`));
+      for (const row of matches) {
+        if (row.notifiedKey) await deleteRows(18, votesKey, 'Results', { notifiedKey: row.notifiedKey });
+        else if (row.operationKey) await deleteRows(18, votesKey, 'Results', { operationKey: row.operationKey });
+      }
+    } catch (error) {
+      console.error(`[commissionerAdmin] cleanup failed for draft pick ${pickNumber}`, error);
+    }
+  }
+};
+
 const authenticateAdmin = async (pin, votesKey, authMode, commissionerName) => {
   const pins = await sheetOpsRows(18, 'Pins', votesKey);
   const developerMode = authMode === 'developer';
@@ -224,6 +266,111 @@ export default async (request) => {
       config.draftActiveEndMinutes = draftActiveEndMinutes;
       config = await writeLeagueConfig(votesKey, config, adminName);
       return json({ ok: true, config, adminName, message: 'Draft clock settings saved' });
+    }
+
+    if (action === 'saveDraftRounds') {
+      const draftStart = new Date(config.draftStart);
+      if (!Number.isFinite(draftStart.getTime()) || Date.now() >= draftStart.getTime()) {
+        return json({ ok: false, error: 'The number of rounds is locked once the scheduled draft begins' }, 409);
+      }
+      const draftRounds = Number(body.draftRounds);
+      if (!Number.isInteger(draftRounds) || draftRounds < 1 || draftRounds > 20) {
+        return json({ ok: false, error: 'Draft rounds must be a whole number from 1 to 20' }, 400);
+      }
+      config.draftRounds = draftRounds;
+      delete config.draftClockOverride;
+      config = await writeLeagueConfig(votesKey, config, adminName);
+      return json({ ok: true, config, adminName, message: `Draft set to ${draftRounds} round${draftRounds === 1 ? '' : 's'}` });
+    }
+
+    if (action === 'setDraftPick') {
+      if (body.confirmed !== true) return json({ ok: false, error: 'Confirm the commissioner draft correction' }, 400);
+      const [draftRows, logs, results] = await Promise.all([
+        sheetOpsRows(17, 'Draft', draftKey), sheetOpsRows(17, 'DraftLog', draftKey), sheetOpsRows(18, 'Results', votesKey),
+      ]);
+      const draft = draftContext(draftRows, config);
+      if (!draft.teamField || draft.order.some((team) => !draft.cells.some((cell) => cell.team === team && cell.row))) {
+        return json({ ok: false, error: 'Draft sheet members do not match the configured draft order' }, 409);
+      }
+      if (draft.hasGap) return json({ ok: false, error: 'The draft board already contains a gap. Use Reset draft from pick to repair it first.' }, 409);
+      const team = draft.order.find((name) => normalize(name) === normalize(body.team));
+      const round = Number(body.round);
+      const cell = draft.cells.find((item) => item.team === team && item.round === round);
+      if (!team || !cell) return json({ ok: false, error: 'Choose a valid manager and round' }, 400);
+      const requested = String(body.pick || '').trim();
+      const command = normalize(requested);
+      if (!requested) return json({ ok: false, error: 'Enter a player name, PASS, or RESET' }, 400);
+
+      if (command === 'reset') {
+        if (!cell.value) return json({ ok: false, error: 'That draft slot is already empty' }, 409);
+        if (cell.pickNumber !== draft.nextPick - 1) {
+          return json({ ok: false, error: `Pick ${cell.pickNumber} is not the latest completed pick. Use Reset draft from pick ${cell.pickNumber} to safely clear it and everything after it.` }, 409);
+        }
+        await patchRows(17, draftKey, 'Draft', { [draft.teamField]: cell.row[draft.teamField] }, { [cell.column]: '' });
+        await clearDraftArtifacts({ draftKey, votesKey, pickNumbers: [cell.pickNumber], logs, results });
+        config.draftClockOverride = { pickNumber: cell.pickNumber, startedAt: new Date().toISOString(), resetBy: adminName };
+        config = await writeLeagueConfig(votesKey, config, adminName);
+        let warning = '';
+        try {
+          if (!process.env.DRAFT_DISCORD_WEBHOOK_URL) throw new Error('Draft Discord webhook is not configured');
+          await postDiscord(process.env.DRAFT_DISCORD_WEBHOOK_URL, `↩️ **Draft pick reset** — ${adminName} cleared Round ${round}, Pick ${cell.pickNumber} for **${team}**. ${team} is back on the clock.`);
+        } catch (error) { console.error('[commissionerAdmin] reset notification failed', error); warning = ' The reset succeeded, but Discord could not be notified.'; }
+        return json({ ok: true, config, adminName, message: `Pick ${cell.pickNumber} reset. ${team} is back on the clock.${warning}` });
+      }
+
+      if (!cell.value && cell.pickNumber !== draft.nextPick) {
+        return json({ ok: false, error: `The next available slot is pick ${draft.nextPick}. Use Reset draft from pick if the board needs to rewind.` }, 409);
+      }
+      const storedPick = command === 'pass' ? 'PASS' : requested;
+      if (command !== 'pass' && draft.cells.some((item) => item.pickNumber !== cell.pickNumber && normalize(item.value) === command)) {
+        return json({ ok: false, error: `${requested} is already on the draft board` }, 409);
+      }
+      const priorLogs = logs.filter((row) => Number(row.pickNumber) === cell.pickNumber)
+        .sort((a, b) => new Date(b.submittedAt || 0) - new Date(a.submittedAt || 0));
+      const submittedAt = priorLogs[0]?.submittedAt || new Date().toISOString();
+      await patchRows(17, draftKey, 'Draft', { [draft.teamField]: cell.row[draft.teamField] }, { [cell.column]: storedPick });
+      await clearDraftArtifacts({ draftKey, votesKey, pickNumbers: [cell.pickNumber], logs, results });
+      await appendSheetOpsRow(17, 'DraftLog', {
+        pickNumber: cell.pickNumber, round, team, pick: storedPick,
+        status: command === 'pass' ? 'PASSED' : 'PICKED', submittedAt,
+        windowHours: Number(config.pickWindowHours || 12), source: 'COMMISSIONER', updatedBy: adminName,
+      }, draftKey);
+      let warning = '';
+      try {
+        if (!process.env.DRAFT_DISCORD_WEBHOOK_URL) throw new Error('Draft Discord webhook is not configured');
+        await postDiscord(process.env.DRAFT_DISCORD_WEBHOOK_URL, `🛠️ **Commissioner draft update** — ${adminName} set Round ${round}, Pick ${cell.pickNumber} for **${team}** to **${storedPick}**.`);
+      } catch (error) { console.error('[commissionerAdmin] correction notification failed', error); warning = ' The correction succeeded, but Discord could not be notified.'; }
+      return json({ ok: true, config, adminName, message: `Round ${round}, ${team} updated to ${storedPick}.${warning}` });
+    }
+
+    if (action === 'resetDraftFromPick') {
+      if (body.confirmedReset !== true) return json({ ok: false, error: 'Confirm the permanent draft rewind' }, 400);
+      const [draftRows, logs, results] = await Promise.all([
+        sheetOpsRows(17, 'Draft', draftKey), sheetOpsRows(17, 'DraftLog', draftKey), sheetOpsRows(18, 'Results', votesKey),
+      ]);
+      const draft = draftContext(draftRows, config);
+      const pickNumber = Number(body.pickNumber);
+      if (!Number.isInteger(pickNumber) || pickNumber < 1 || pickNumber > draft.cells.length) {
+        return json({ ok: false, error: `Choose a pick from 1 to ${draft.cells.length}` }, 400);
+      }
+      if (pickNumber > draft.nextPick) {
+        return json({ ok: false, error: `Pick ${pickNumber} has not been reached. The current draft position is pick ${draft.nextPick}.` }, 409);
+      }
+      const target = draft.cells[pickNumber - 1];
+      if (!draft.teamField || !target?.row) return json({ ok: false, error: 'Draft sheet members do not match the configured order' }, 409);
+      const affected = draft.cells.filter((cell) => cell.pickNumber >= pickNumber);
+      for (const cell of [...affected].reverse()) {
+        if (cell.value) await patchRows(17, draftKey, 'Draft', { [draft.teamField]: cell.row[draft.teamField] }, { [cell.column]: '' });
+      }
+      await clearDraftArtifacts({ draftKey, votesKey, pickNumbers: affected.map((cell) => cell.pickNumber), logs, results });
+      config.draftClockOverride = { pickNumber, startedAt: new Date().toISOString(), resetBy: adminName };
+      config = await writeLeagueConfig(votesKey, config, adminName);
+      let warning = '';
+      try {
+        if (!process.env.DRAFT_DISCORD_WEBHOOK_URL) throw new Error('Draft Discord webhook is not configured');
+        await postDiscord(process.env.DRAFT_DISCORD_WEBHOOK_URL, `⏪ **Draft reset** — ${adminName} reset the draft from Round ${target.round}, Pick ${pickNumber}. Everything before that pick remains unchanged; that pick and all later picks were cleared. **${target.team}** is back on the clock.`);
+      } catch (error) { console.error('[commissionerAdmin] rewind notification failed', error); warning = ' The rewind succeeded, but Discord could not be notified.'; }
+      return json({ ok: true, config, adminName, message: `Draft reset from pick ${pickNumber}. ${target.team} is back on the clock.${warning}` });
     }
 
     if (action === 'saveDues') {

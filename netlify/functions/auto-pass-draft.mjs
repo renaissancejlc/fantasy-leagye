@@ -8,7 +8,6 @@ import { readLeagueConfig } from './_shared/league-config.mjs';
 
 const DRAFT_CONNECTION_ID = 17;
 const VOTES_CONNECTION_ID = 18;
-const ROUNDS = 3;
 const PICK_WINDOW_MINUTES = 12 * 60;
 const ACTIVE_TIME_ZONE = 'America/Los_Angeles';
 const DEFAULT_ACTIVE_START_MINUTES = 8 * 60;
@@ -84,11 +83,11 @@ export const computeActiveDeadline = (startDate, minutes = PICK_WINDOW_MINUTES, 
   return cursor;
 };
 
-const getBoardState = (rows, teamField, teamOrder = TEAM_ORDER) => {
+const getBoardState = (rows, teamField, teamOrder = TEAM_ORDER, rounds = 3) => {
   const orderedRows = teamOrder.map((team) => rows.find((row) => normalize(row?.[teamField]) === normalize(team)));
   if (orderedRows.some((row) => !row)) return { valid: false, reason: 'Draft team list is incomplete' };
   const cells = [];
-  for (let round = 1; round <= ROUNDS; round += 1) {
+  for (let round = 1; round <= rounds; round += 1) {
     for (const row of orderedRows) cells.push(String(row[`Round ${round}`] || '').trim());
   }
   const firstEmpty = cells.findIndex((cell) => !cell || cell === '—');
@@ -125,14 +124,14 @@ const patchEmptyDraftCell = async (apiKey, teamField, team, round) => {
   return data?.row && normalize(data.row[`Round ${round}`]) === 'pass' ? data.row : null;
 };
 
-const announcePass = async ({ webhook, votesKey, resultRows, pickNumber, round, team, teamOrder = TEAM_ORDER }) => {
+const announcePass = async ({ webhook, votesKey, resultRows, pickNumber, round, team, teamOrder = TEAM_ORDER, rounds = 3 }) => {
   const notifiedKey = `draft-auto-pass-${pickNumber}`;
   if (resultRows.some((row) => row.notifiedKey === notifiedKey)) return;
-  const draftComplete = pickNumber >= teamOrder.length * ROUNDS;
+  const draftComplete = pickNumber >= teamOrder.length * rounds;
   const nextTeam = draftComplete ? '' : teamOrder[pickNumber % teamOrder.length];
   const nextUserId = DISCORD_USER_IDS[normalize(nextTeam)] || '';
   const followUp = draftComplete
-    ? '\n🏁 **Draft complete!** All three rounds are finished.'
+    ? `\n🏁 **Draft complete!** All ${rounds} rounds are finished.`
     : `\n➡️ Up next: ${nextUserId ? `<@${nextUserId}> (**${nextTeam}**)` : `**${nextTeam}**`}`;
   await postDiscord(
     webhook,
@@ -170,19 +169,20 @@ export default async () => {
     const activeStartMinutes = Number.isInteger(Number(leagueConfig.draftActiveStartMinutes)) ? Number(leagueConfig.draftActiveStartMinutes) : DEFAULT_ACTIVE_START_MINUTES;
     const activeEndMinutes = Number.isInteger(Number(leagueConfig.draftActiveEndMinutes)) ? Number(leagueConfig.draftActiveEndMinutes) : DEFAULT_ACTIVE_END_MINUTES;
     const activeTimeZone = leagueConfig.draftTimeZone || ACTIVE_TIME_ZONE;
+    const rounds = Math.max(1, Math.min(20, Number(leagueConfig.draftRounds || 3)));
 
     // Retry Discord for an automatic pass that was written successfully during
     // a prior run but whose notification failed afterward.
     for (const log of logs.filter((row) => normalize(row.source) === 'auto-pass')) {
       await announcePass({
         webhook, votesKey, resultRows,
-        pickNumber: Number(log.pickNumber), round: Number(log.round), team: String(log.team || ''), teamOrder,
+        pickNumber: Number(log.pickNumber), round: Number(log.round), team: String(log.team || ''), teamOrder, rounds,
       });
     }
 
     const teamField = getTeamField(rows);
     if (!teamField) return new Response('Draft team column was not found', { status: 409 });
-    const state = getBoardState(rows, teamField, teamOrder);
+    const state = getBoardState(rows, teamField, teamOrder, rounds);
     if (!state.valid) return new Response(state.reason, { status: 409 });
 
     // Recover a run that updated the Draft cell but stopped before it could
@@ -201,7 +201,7 @@ export default async () => {
         source: 'AUTO-PASS',
       }, draftKey);
       logs.push({ pickNumber, round, team, source: 'AUTO-PASS' });
-      await announcePass({ webhook, votesKey, resultRows, pickNumber, round, team, teamOrder });
+      await announcePass({ webhook, votesKey, resultRows, pickNumber, round, team, teamOrder, rounds });
       return new Response(`Recovered automatic pass for ${team} at pick ${pickNumber}`);
     }
     if (state.complete) return new Response('Draft complete');
@@ -217,6 +217,10 @@ export default async () => {
       if (!previousLogs.length) return new Response(`Missing DraftLog row for pick ${previousPick}`, { status: 409 });
       clockStart = previousLogs[0];
     }
+    if (Number(leagueConfig.draftClockOverride?.pickNumber) === state.pickNumber) {
+      const overrideStart = new Date(leagueConfig.draftClockOverride.startedAt);
+      if (!Number.isNaN(overrideStart.getTime())) clockStart = overrideStart;
+    }
 
     const deadline = computeActiveDeadline(clockStart, pickWindowMinutes, activeTimeZone, activeStartMinutes, activeEndMinutes);
     if (Date.now() < deadline.getTime()) return new Response(`Pick ${state.pickNumber} is not expired`);
@@ -225,7 +229,7 @@ export default async () => {
     // empty-cell match is an optimistic lock against picks submitted concurrently.
     const latestRows = await sheetOpsRows(DRAFT_CONNECTION_ID, 'Draft', draftKey);
     const latestTeamField = getTeamField(latestRows);
-    const latestState = getBoardState(latestRows, latestTeamField, teamOrder);
+    const latestState = getBoardState(latestRows, latestTeamField, teamOrder, rounds);
     if (!latestState.valid || latestState.complete || latestState.pickNumber !== state.pickNumber || latestState.team !== state.team) {
       return new Response('Draft advanced before pass; no mutation performed');
     }
@@ -254,7 +258,7 @@ export default async () => {
       windowHours: pickWindowMinutes / 60,
       source: 'AUTO-PASS',
     }, draftKey);
-    await announcePass({ webhook, votesKey, resultRows, ...state, teamOrder });
+    await announcePass({ webhook, votesKey, resultRows, ...state, teamOrder, rounds });
     return new Response(`Passed ${state.team} at pick ${state.pickNumber}`);
   } catch (error) {
     console.error('[autoPassDraft]', error);

@@ -7,6 +7,7 @@ export const DEFAULT_CONFIG = {
   members: DEFAULT_MEMBERS,
   draftOrder: DEFAULT_MEMBERS,
   draftOrderSeason: '2026',
+  draftRounds: 3,
   pickWindowHours: 12,
   draftActiveStartMinutes: 8 * 60,
   draftActiveEndMinutes: 23 * 60,

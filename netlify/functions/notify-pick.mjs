@@ -69,6 +69,7 @@ export default async (request) => {
       || Object.keys(draftRows[0] || {}).find((key) => !/^round\s+\d+$/i.test(key));
     const draftRow = draftRows.find((row) => normalize(row?.[teamField]) === normalize(team));
     const draftOrder = leagueConfig.draftOrder?.length ? leagueConfig.draftOrder : draftRows.map((row) => row?.[teamField]).filter(Boolean);
+    const draftRounds = Math.max(1, Math.min(20, Number(leagueConfig.draftRounds || 3)));
     const teamIndex = draftOrder.findIndex((name) => normalize(name) === normalize(team));
     const expectedPickNumber = (round - 1) * draftRows.length + teamIndex + 1;
     const sheetPick = String(draftRow?.[`Round ${round}`] || '').trim();
@@ -89,12 +90,12 @@ export default async (request) => {
     const notifiedKey = `draft-${round}-${pickNumber}-${normalize(team)}-${normalize(pick)}`;
     if (resultRows.some((row) => row.notifiedKey === notifiedKey)) return json({ ok: true, duplicate: true });
     const action = status === 'PASSED' ? `**${team}** passes.` : `**${team}** selects **${pick}**.`;
-    const totalDraftPicks = draftRows.length * 3;
+    const totalDraftPicks = draftRows.length * draftRounds;
     const draftComplete = totalDraftPicks > 0 && expectedPickNumber === totalDraftPicks;
     const nextTeam = draftComplete ? '' : String(draftOrder[(teamIndex + 1) % draftOrder.length] || '').trim();
     const nextUserId = DISCORD_USER_IDS[normalize(nextTeam)] || '';
     const followUp = draftComplete
-      ? '\n🏁 **Draft complete!** All three rounds are finished.'
+      ? `\n🏁 **Draft complete!** All ${draftRounds} rounds are finished.`
       : nextTeam
         ? `\n➡️ Up next: ${nextUserId ? `<@${nextUserId}> (**${nextTeam}**)` : `**${nextTeam}**`}`
         : '';

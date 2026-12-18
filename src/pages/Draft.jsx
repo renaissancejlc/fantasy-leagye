@@ -367,8 +367,12 @@ export default function DraftPage() {
   const DRAFT_YEAR = Number(new Intl.DateTimeFormat('en-US', { year: 'numeric', timeZone: configuredDraftTimeZone }).format(new Date(configuredDraftStart)));
   const DRAFT_START_LABEL = new Intl.DateTimeFormat(undefined, { dateStyle: 'long', timeStyle: 'short', timeZone: configuredDraftTimeZone }).format(new Date(configuredDraftStart));
   useEffect(() => {
-    fetch('/.netlify/functions/league-config').then((res) => res.ok ? res.json() : Promise.reject())
-      .then((data) => setLeagueConfig(data.config)).catch(() => {});
+    let active = true;
+    const refreshConfig = () => fetch('/.netlify/functions/league-config', { cache: 'no-store' }).then((res) => res.ok ? res.json() : Promise.reject())
+      .then((data) => { if (active) setLeagueConfig(data.config); }).catch(() => {});
+    refreshConfig();
+    const timer = setInterval(refreshConfig, 30_000);
+    return () => { active = false; clearInterval(timer); };
   }, []);
   const [previewMode, setPreviewMode] = useState(false);
   const [timeLeft, setTimeLeft] = useState({
@@ -547,7 +551,7 @@ const [phoneBook, setPhoneBook] = useState(STATIC_PHONE_BOOK);
       }
       const formatted = latestRows.map(row => ({
         name: getDraftTeamName(row, teamField),
-        picks: getDraftRoundPicks(row)
+        picks: Array.from({ length: rounds }, (_, index) => row?.[`Round ${index + 1}`] || '—')
       }));
 
       // Recompute the authoritative turn from the freshly fetched sheet. Never
@@ -710,7 +714,7 @@ async function refreshDraftOnce(forceNetwork = false) {
     const teamField = getDraftTeamField(rows);
     const formatted = rows.map(row => ({
       name: getDraftTeamName(row, teamField),
-      picks: getDraftRoundPicks(row)
+      picks: Array.from({ length: rounds }, (_, index) => row?.[`Round ${index + 1}`] || '—')
     }));
     setPlayersPicks(formatted);
     const allPicks = formatted
@@ -935,14 +939,14 @@ function computeActiveDuration(startDate, endDate, tz = ACTIVE_TZ, activeStartMi
     return configuredOrder.map((n) => byNorm.get(normalize(n)) || n);
   }, [playersPicks, leagueConfig?.draftOrder, leagueConfig?.members]);
   const totalTeams = teamOrder.length;
-  const rounds = 3;
+  const rounds = Math.max(1, Math.min(20, Number(leagueConfig?.draftRounds || 3)));
   const orderedPlayersPicks = React.useMemo(() => teamOrder.map((name) => (
     playersPicks.find((player) => normalize(player.name) === normalize(name)) || { name, picks: Array(rounds).fill('—') }
-  )), [playersPicks, teamOrder]);
+  )), [playersPicks, teamOrder, rounds]);
   const filledCount = React.useMemo(() => orderedPlayersPicks.reduce(
     (acc, player) => acc + player.picks.slice(0, rounds).filter((pick) => pick && pick !== '—').length,
     0
-  ), [orderedPlayersPicks]);
+  ), [orderedPlayersPicks, rounds]);
   const overallPick = filledCount + 1;
   const currentRound = Math.min(Math.ceil(overallPick / Math.max(totalTeams, 1)), rounds);
   const idxInRound = (overallPick - 1) % Math.max(totalTeams, 1);
@@ -980,6 +984,11 @@ const computeNextUp = React.useCallback(() => {
 // };
 
 const lastSubmittedAt = React.useMemo(() => {
+  const override = leagueConfig?.draftClockOverride;
+  if (Number(override?.pickNumber) === overallPick) {
+    const overrideDate = new Date(override.startedAt);
+    if (!isNaN(+overrideDate)) return overrideDate;
+  }
   // The current clock must be anchored only by the immediately preceding pick.
   // Taking the newest timestamp from the whole log lets stray/future rows move
   // an unrelated clock, while preferring a browser fallback can reset it.
@@ -999,7 +1008,7 @@ const lastSubmittedAt = React.useMemo(() => {
   if (authoritative) return authoritative;
   const local = localSubmitAt ? new Date(localSubmitAt) : null;
   return local && !isNaN(+local) ? local : null;
-}, [draftLogRows, localSubmitAt, overallPick, configuredDraftTimeZone, DRAFT_YEAR]);
+}, [draftLogRows, localSubmitAt, overallPick, configuredDraftTimeZone, DRAFT_YEAR, leagueConfig?.draftClockOverride]);
 
 // --- Local per-pick start fallback (used ONLY if DraftLog is unavailable) ---
 const PICK_START_KEY = (pid) => `fantasy:pickStart:${pid}`;
@@ -1031,6 +1040,11 @@ const lastPickIdRef = useRef(null);
 useEffect(() => {
   // Compute the best available start for this pick
   const computeStart = () => {
+    const override = leagueConfig?.draftClockOverride;
+    if (Number(override?.pickNumber) === overallPick) {
+      const overrideDate = new Date(override.startedAt);
+      if (!isNaN(+overrideDate)) return overrideDate;
+    }
     if (overallPick <= 1) return draftStart; // first pick anchors to configured start
     if (lastSubmittedAt) return lastSubmittedAt; // authoritative: DraftLog timestamp
     const stored = loadPickStart(pickId); // local, per-device fallback
